@@ -45,4 +45,5 @@ export interface LauncherConfig {
   agents: AgentEntry[];
   scan_dirs: string[];
   recent_dirs: string[];
+  toggle_shortcut: string | null;
 }

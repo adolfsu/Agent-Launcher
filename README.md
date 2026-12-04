@@ -21,8 +21,9 @@
   - 每 2 秒自动刷新运行状态、实例数与内存占用（MB）。
   - 支持 **启动 / 优雅关闭（自动兜底强杀残留进程树）/ 强制终止 / 一键重启**。
   - CLI 类 Agent 启动时支持快速选择或记忆最近使用的项目工作目录，自动在 Windows Terminal / PowerShell 中拉起。
-- **系统托盘常驻**
-  - 关闭窗口自动最小化到系统托盘，点击托盘图标随时呼出主界面。
+- **系统托盘常驻 & 全局快捷键**
+  - 关闭窗口自动最小化到系统托盘，点击托盘图标随时呼出。
+  - 默认支持全局快捷键 `Alt+Shift+A` 一键唤起或隐藏到托盘，可在右上角「设置」中自由录制或关闭快捷键。
 
 ---
 
@@ -69,7 +70,8 @@ npm run tauri build -- --no-bundle
 │   │   ├── AgentCard.tsx       # Agent 状态卡片与启停控制
 │   │   ├── AddEditModal.tsx    # 手动添加 / 编辑弹窗
 │   │   ├── ScanModal.tsx       # 自动扫描与目录管理弹窗
-│   │   └── CliLaunchModal.tsx  # CLI 项目工作目录选择弹窗
+│   │   ├── CliLaunchModal.tsx  # CLI 项目工作目录选择弹窗
+│   │   └── SettingsModal.tsx   # 全局快捷键与设置弹窗
 │   └── types/agent.ts          # TypeScript 类型定义
 ├── src-tauri/                  # Rust / Tauri v2 后端
 │   ├── Cargo.toml

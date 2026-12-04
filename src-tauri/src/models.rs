@@ -60,11 +60,17 @@ pub struct ScanCandidate {
     pub already_added: bool,
 }
 
+pub fn default_toggle_shortcut() -> Option<String> {
+    Some("Alt+Shift+A".to_string())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LauncherConfig {
     pub agents: Vec<AgentEntry>,
     pub scan_dirs: Vec<String>,
     pub recent_dirs: Vec<String>,
+    #[serde(default = "default_toggle_shortcut")]
+    pub toggle_shortcut: Option<String>,
 }
 
 impl Default for LauncherConfig {
@@ -81,6 +87,7 @@ impl Default for LauncherConfig {
             agents: Vec::new(),
             scan_dirs: default_dirs,
             recent_dirs: vec![user_profile],
+            toggle_shortcut: default_toggle_shortcut(),
         }
     }
 }

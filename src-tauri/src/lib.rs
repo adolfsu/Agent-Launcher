@@ -9,12 +9,54 @@ use std::sync::Mutex;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Manager, State, WindowEvent,
+    AppHandle, Manager, State, WindowEvent,
 };
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use uuid::Uuid;
 
 struct AppState {
     config: Mutex<LauncherConfig>,
+}
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+fn toggle_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let is_visible = window.is_visible().unwrap_or(false);
+        let is_minimized = window.is_minimized().unwrap_or(false);
+        let is_focused = window.is_focused().unwrap_or(false);
+
+        if is_visible && !is_minimized && is_focused {
+            let _ = window.hide();
+        } else {
+            let _ = window.show();
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        }
+    }
+}
+
+fn apply_global_shortcut(app: &AppHandle, shortcut: Option<&str>) -> Result<(), String> {
+    let gs = app.global_shortcut();
+    let _ = gs.unregister_all();
+    if let Some(sc) = shortcut {
+        let trimmed = sc.trim();
+        if !trimmed.is_empty() {
+            gs.register(trimmed).map_err(|e| {
+                format!(
+                    "无法注册快捷键「{}」（可能格式不支持或已被其他软件占用）: {}",
+                    trimmed, e
+                )
+            })?;
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -106,6 +148,49 @@ fn update_scan_dirs(state: State<AppState>, scan_dirs: Vec<String>) -> Result<La
     cfg.scan_dirs = scan_dirs;
     storage::save_config(&cfg)?;
     Ok(cfg.clone())
+}
+
+#[tauri::command]
+fn update_toggle_shortcut(
+    app: AppHandle,
+    state: State<AppState>,
+    shortcut: Option<String>,
+) -> Result<LauncherConfig, String> {
+    let normalized = shortcut
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut cfg = state.config.lock().unwrap();
+    let previous = cfg.toggle_shortcut.clone();
+
+    if let Err(err) = apply_global_shortcut(&app, normalized.as_deref()) {
+        let _ = apply_global_shortcut(&app, previous.as_deref());
+        return Err(err);
+    }
+
+    cfg.toggle_shortcut = normalized;
+    storage::save_config(&cfg)?;
+    Ok(cfg.clone())
+}
+
+#[tauri::command]
+fn set_shortcut_suspended(
+    app: AppHandle,
+    state: State<AppState>,
+    suspended: bool,
+) -> Result<(), String> {
+    if suspended {
+        let _ = app.global_shortcut().unregister_all();
+    } else {
+        let cfg = state.config.lock().unwrap();
+        let _ = apply_global_shortcut(&app, cfg.toggle_shortcut.as_deref());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn get_config_file_path() -> String {
+    storage::config_path().to_string_lossy().to_string()
 }
 
 #[tauri::command]
@@ -212,18 +297,35 @@ pub fn run() {
         let _ = storage::save_config(&initial_config);
     }
 
+    let initial_shortcut = initial_config.toggle_shortcut.clone();
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| {
+                    if event.state() == ShortcutState::Pressed {
+                        toggle_main_window(app);
+                    }
+                })
+                .build(),
+        )
         .manage(AppState {
             config: Mutex::new(initial_config),
         })
-        .setup(|app| {
+        .setup(move |app| {
             if cfg!(debug_assertions) {
                 app.handle().plugin(
                     tauri_plugin_log::Builder::default()
                         .level(log::LevelFilter::Info)
                         .build(),
                 )?;
+            }
+
+            if let Some(ref sc) = initial_shortcut {
+                if let Err(e) = apply_global_shortcut(app.handle(), Some(sc)) {
+                    log::warn!("Initial global shortcut registration failed: {}", e);
+                }
             }
 
             let show_item = MenuItem::with_id(app, "show", "打开 Agent 启动器", true, None::<&str>)?;
@@ -236,11 +338,7 @@ pub fn run() {
                 .tooltip("Agent Launcher")
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => {
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.unminimize();
-                            let _ = window.set_focus();
-                        }
+                        show_main_window(app);
                     }
                     "quit" => {
                         app.exit(0);
@@ -254,16 +352,7 @@ pub fn run() {
                         ..
                     } = event
                     {
-                        let app = tray.app_handle();
-                        if let Some(window) = app.get_webview_window("main") {
-                            if window.is_visible().unwrap_or(false) {
-                                let _ = window.hide();
-                            } else {
-                                let _ = window.show();
-                                let _ = window.unminimize();
-                                let _ = window.set_focus();
-                            }
-                        }
+                        toggle_main_window(tray.app_handle());
                     }
                 })
                 .build(app)?;
@@ -285,6 +374,9 @@ pub fn run() {
             delete_agent,
             toggle_pin,
             update_scan_dirs,
+            update_toggle_shortcut,
+            set_shortcut_suspended,
+            get_config_file_path,
             start_agent,
             stop_agent,
             restart_agent,

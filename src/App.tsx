@@ -1,10 +1,11 @@
 import { invoke } from '@tauri-apps/api/core';
-import { Bot, Plus, Radar, Search } from 'lucide-react';
+import { Bot, Plus, Radar, Search, Settings } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AddEditModal } from './components/AddEditModal';
 import { AgentCard } from './components/AgentCard';
 import { CliLaunchModal } from './components/CliLaunchModal';
 import { ScanModal } from './components/ScanModal';
+import { SettingsModal } from './components/SettingsModal';
 import type { AgentEntry, AgentStatus, LauncherConfig, ScanCandidate } from './types/agent';
 
 type FilterTab = 'all' | 'running' | 'pinned' | 'desktop' | 'cli' | 'service';
@@ -23,6 +24,7 @@ export function App() {
     agents: [],
     scan_dirs: [],
     recent_dirs: [],
+    toggle_shortcut: 'Alt+Shift+A',
   });
   const [statuses, setStatuses] = useState<Record<string, AgentStatus>>({});
   const [search, setSearch] = useState('');
@@ -31,6 +33,7 @@ export function App() {
   const [toast, setToast] = useState<{ msg: string; error?: boolean } | null>(null);
 
   const [showScan, setShowScan] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
   const [editingAgent, setEditingAgent] = useState<AgentEntry | null | undefined>(undefined);
   const [cliTarget, setCliTarget] = useState<AgentEntry | null>(null);
 
@@ -227,6 +230,15 @@ export function App() {
                 已纳管 <span className="font-medium text-slate-200">{config.agents.length}</span> 个
                 Agent ·{' '}
                 <span className="font-medium text-emerald-400">{runningCount}</span> 个运行中
+                {config.toggle_shortcut && (
+                  <>
+                    {' '}
+                    · 快捷键{' '}
+                    <span className="rounded bg-slate-800/90 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                      {config.toggle_shortcut}
+                    </span>
+                  </>
+                )}
               </p>
             </div>
           </div>
@@ -256,6 +268,14 @@ export function App() {
             >
               <Plus className="h-4 w-4" />
               手动添加
+            </button>
+
+            <button
+              onClick={() => setShowSettings(true)}
+              title="设置全局快捷键与配置"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900 p-2 text-slate-300 transition hover:border-slate-700 hover:bg-slate-800 hover:text-slate-100"
+            >
+              <Settings className="h-4 w-4" />
             </button>
           </div>
         </div>
@@ -357,6 +377,22 @@ export function App() {
           recentDirs={config.recent_dirs}
           onLaunch={(dir) => handleCliLaunch(cliTarget, dir)}
           onClose={() => setCliTarget(null)}
+        />
+      )}
+
+      {showSettings && (
+        <SettingsModal
+          currentShortcut={config.toggle_shortcut}
+          onSaveShortcut={async (shortcut) => {
+            const cfg = await invoke<LauncherConfig>('update_toggle_shortcut', { shortcut });
+            setConfig(cfg);
+            showNotice(
+              cfg.toggle_shortcut
+                ? `已更新全局快捷键：${cfg.toggle_shortcut}`
+                : '已禁用全局快捷键',
+            );
+          }}
+          onClose={() => setShowSettings(false)}
         />
       )}
     </div>
