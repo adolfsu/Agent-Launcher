@@ -1,0 +1,366 @@
+import { invoke } from '@tauri-apps/api/core';
+import { Bot, Plus, Radar, Search } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { AddEditModal } from './components/AddEditModal';
+import { AgentCard } from './components/AgentCard';
+import { CliLaunchModal } from './components/CliLaunchModal';
+import { ScanModal } from './components/ScanModal';
+import type { AgentEntry, AgentStatus, LauncherConfig, ScanCandidate } from './types/agent';
+
+type FilterTab = 'all' | 'running' | 'pinned' | 'desktop' | 'cli' | 'service';
+
+const filterTabs: { id: FilterTab; label: string }[] = [
+  { id: 'all', label: '全部' },
+  { id: 'running', label: '运行中' },
+  { id: 'pinned', label: '已置顶' },
+  { id: 'desktop', label: '桌面端' },
+  { id: 'cli', label: 'CLI' },
+  { id: 'service', label: '服务' },
+];
+
+export function App() {
+  const [config, setConfig] = useState<LauncherConfig>({
+    agents: [],
+    scan_dirs: [],
+    recent_dirs: [],
+  });
+  const [statuses, setStatuses] = useState<Record<string, AgentStatus>>({});
+  const [search, setSearch] = useState('');
+  const [tab, setTab] = useState<FilterTab>('all');
+  const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
+  const [toast, setToast] = useState<{ msg: string; error?: boolean } | null>(null);
+
+  const [showScan, setShowScan] = useState(false);
+  const [editingAgent, setEditingAgent] = useState<AgentEntry | null | undefined>(undefined);
+  const [cliTarget, setCliTarget] = useState<AgentEntry | null>(null);
+
+  const showNotice = useCallback((msg: string, error = false) => {
+    setToast({ msg, error });
+    setTimeout(() => {
+      setToast((prev) => (prev?.msg === msg ? null : prev));
+    }, 3000);
+  }, []);
+
+  const refreshStatuses = useCallback(async () => {
+    try {
+      const list = await invoke<AgentStatus[]>('get_statuses');
+      const map: Record<string, AgentStatus> = {};
+      list.forEach((s) => {
+        map[s.id] = s;
+      });
+      setStatuses(map);
+    } catch {
+      // Ignore transient polling errors
+    }
+  }, []);
+
+  const loadConfig = useCallback(async () => {
+    try {
+      const cfg = await invoke<LauncherConfig>('get_config');
+      setConfig(cfg);
+      await refreshStatuses();
+    } catch (e) {
+      showNotice(`加载配置失败: ${String(e)}`, true);
+    }
+  }, [refreshStatuses, showNotice]);
+
+  useEffect(() => {
+    void loadConfig();
+  }, [loadConfig]);
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      void refreshStatuses();
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [refreshStatuses]);
+
+  const setAgentBusy = (id: string, val: boolean) => {
+    setBusyIds((prev) => ({ ...prev, [id]: val }));
+  };
+
+  const handleStart = async (agent: AgentEntry) => {
+    if (agent.launch_mode === 'cli_terminal') {
+      setCliTarget(agent);
+      return;
+    }
+    setAgentBusy(agent.id, true);
+    try {
+      const cfg = await invoke<LauncherConfig>('start_agent', {
+        id: agent.id,
+        workingDir: null,
+      });
+      setConfig(cfg);
+      showNotice(`已启动 ${agent.name}`);
+      setTimeout(() => void refreshStatuses(), 600);
+    } catch (e) {
+      showNotice(String(e), true);
+    } finally {
+      setAgentBusy(agent.id, false);
+    }
+  };
+
+  const handleCliLaunch = async (agent: AgentEntry, dir: string) => {
+    setAgentBusy(agent.id, true);
+    try {
+      const cfg = await invoke<LauncherConfig>('start_agent', {
+        id: agent.id,
+        workingDir: dir || null,
+      });
+      setConfig(cfg);
+      showNotice(`已在终端启动 ${agent.name}`);
+      setTimeout(() => void refreshStatuses(), 600);
+    } catch (e) {
+      showNotice(String(e), true);
+    } finally {
+      setAgentBusy(agent.id, false);
+    }
+  };
+
+  const handleStop = async (agent: AgentEntry, force: boolean) => {
+    setAgentBusy(agent.id, true);
+    try {
+      await invoke('stop_agent', { id: agent.id, force });
+      showNotice(force ? `已强制结束 ${agent.name}` : `已关闭 ${agent.name}`);
+      setTimeout(() => void refreshStatuses(), 500);
+    } catch (e) {
+      showNotice(String(e), true);
+    } finally {
+      setAgentBusy(agent.id, false);
+    }
+  };
+
+  const handleRestart = async (agent: AgentEntry) => {
+    setAgentBusy(agent.id, true);
+    try {
+      await invoke('restart_agent', {
+        id: agent.id,
+        workingDir: agent.working_dir,
+      });
+      showNotice(`已重启 ${agent.name}`);
+      setTimeout(() => void refreshStatuses(), 800);
+    } catch (e) {
+      showNotice(String(e), true);
+    } finally {
+      setAgentBusy(agent.id, false);
+    }
+  };
+
+  const handleTogglePin = async (agent: AgentEntry) => {
+    try {
+      const cfg = await invoke<LauncherConfig>('toggle_pin', { id: agent.id });
+      setConfig(cfg);
+    } catch (e) {
+      showNotice(String(e), true);
+    }
+  };
+
+  const handleDelete = async (agent: AgentEntry) => {
+    try {
+      const cfg = await invoke<LauncherConfig>('delete_agent', { id: agent.id });
+      setConfig(cfg);
+      showNotice(`已移除 ${agent.name}`);
+    } catch (e) {
+      showNotice(String(e), true);
+    }
+  };
+
+  const handleOpenFolder = async (agent: AgentEntry) => {
+    try {
+      await invoke('open_agent_folder', { id: agent.id });
+    } catch (e) {
+      showNotice(String(e), true);
+    }
+  };
+
+  const handleSaveAgent = async (agent: AgentEntry) => {
+    const cfg = await invoke<LauncherConfig>('upsert_agent', { agent });
+    setConfig(cfg);
+    showNotice(`已保存 ${agent.name}`);
+    void refreshStatuses();
+  };
+
+  const filteredAgents = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return [...config.agents]
+      .filter((a) => {
+        const isRunning = statuses[a.id]?.running ?? false;
+        if (tab === 'running' && !isRunning) return false;
+        if (tab === 'pinned' && !a.pinned) return false;
+        if (tab === 'desktop' && a.kind !== 'desktop') return false;
+        if (tab === 'cli' && a.kind !== 'cli') return false;
+        if (tab === 'service' && a.kind !== 'service') return false;
+
+        if (!q) return true;
+        return (
+          a.name.toLowerCase().includes(q) ||
+          a.description.toLowerCase().includes(q) ||
+          a.executable_path.toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => {
+        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+        const ra = statuses[a.id]?.running ?? false;
+        const rb = statuses[b.id]?.running ?? false;
+        if (ra !== rb) return ra ? -1 : 1;
+        return a.name.localeCompare(b.name, 'zh-CN');
+      });
+  }, [config.agents, statuses, search, tab]);
+
+  const runningCount = useMemo(
+    () => config.agents.filter((a) => statuses[a.id]?.running).length,
+    [config.agents, statuses],
+  );
+
+  return (
+    <div className="flex h-screen flex-col bg-slate-950 text-slate-100">
+      {/* Top Bar */}
+      <header className="border-b border-slate-800/80 bg-slate-950/90 px-6 py-4 backdrop-blur">
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-indigo-600/20 text-indigo-400 ring-1 ring-indigo-500/30">
+              <Bot className="h-5 w-5" />
+            </div>
+            <div>
+              <h1 className="text-lg font-bold tracking-tight text-slate-100">Agent 启动器</h1>
+              <p className="text-xs text-slate-400">
+                已纳管 <span className="font-medium text-slate-200">{config.agents.length}</span> 个
+                Agent ·{' '}
+                <span className="font-medium text-emerald-400">{runningCount}</span> 个运行中
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="relative">
+              <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-500" />
+              <input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="搜索名称、备注或路径..."
+                className="w-60 rounded-xl border border-slate-800 bg-slate-900 py-2 pr-3 pl-9 text-xs text-slate-100 outline-none transition focus:border-indigo-500"
+              />
+            </div>
+
+            <button
+              onClick={() => setShowScan(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3.5 py-2 text-xs font-medium text-slate-200 transition hover:border-indigo-500/50 hover:bg-slate-800"
+            >
+              <Radar className="h-4 w-4 text-indigo-400" />
+              扫描本机
+            </button>
+
+            <button
+              onClick={() => setEditingAgent(null)}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-medium text-white transition hover:bg-indigo-500"
+            >
+              <Plus className="h-4 w-4" />
+              手动添加
+            </button>
+          </div>
+        </div>
+
+        {/* Filter Tabs */}
+        <div className="mx-auto mt-4 flex max-w-6xl items-center gap-1.5 overflow-x-auto">
+          {filterTabs.map((t) => (
+            <button
+              key={t.id}
+              onClick={() => setTab(t.id)}
+              className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                tab === t.id
+                  ? 'bg-indigo-600/20 text-indigo-300 ring-1 ring-indigo-500/35'
+                  : 'text-slate-400 hover:bg-slate-900 hover:text-slate-200'
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+      </header>
+
+      {/* Main Content */}
+      <main className="flex-1 overflow-y-auto px-6 py-5">
+        <div className="mx-auto max-w-6xl">
+          {filteredAgents.length === 0 ? (
+            <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-800 py-20 text-center">
+              <Bot className="h-10 w-10 text-slate-600" />
+              <p className="mt-3 text-sm font-medium text-slate-300">当前筛选下没有 Agent</p>
+              <p className="mt-1 text-xs text-slate-500">
+                点击右上角“扫描本机”自动发现，或“手动添加”任意本地程序
+              </p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              {filteredAgents.map((agent) => (
+                <AgentCard
+                  key={agent.id}
+                  agent={agent}
+                  status={statuses[agent.id]}
+                  busy={Boolean(busyIds[agent.id])}
+                  onStart={handleStart}
+                  onStop={handleStop}
+                  onRestart={handleRestart}
+                  onTogglePin={handleTogglePin}
+                  onEdit={(a) => setEditingAgent(a)}
+                  onDelete={handleDelete}
+                  onOpenFolder={handleOpenFolder}
+                />
+              ))}
+            </div>
+          )}
+        </div>
+      </main>
+
+      {/* Toast */}
+      {toast && (
+        <div
+          className={`fixed right-5 bottom-5 z-50 rounded-xl border px-4 py-2.5 text-xs font-medium shadow-xl backdrop-blur ${
+            toast.error
+              ? 'border-rose-500/40 bg-rose-950/90 text-rose-200'
+              : 'border-slate-700 bg-slate-900/95 text-slate-100'
+          }`}
+        >
+          {toast.msg}
+        </div>
+      )}
+
+      {/* Modals */}
+      {showScan && (
+        <ScanModal
+          scanDirs={config.scan_dirs}
+          onUpdateScanDirs={async (dirs) => {
+            const cfg = await invoke<LauncherConfig>('update_scan_dirs', { scanDirs: dirs });
+            setConfig(cfg);
+          }}
+          onScan={() => invoke<ScanCandidate[]>('scan_system')}
+          onImport={async (cands) => {
+            const cfg = await invoke<LauncherConfig>('import_candidates', { candidates: cands });
+            setConfig(cfg);
+            showNotice(`成功导入 ${cands.length} 个 Agent`);
+            void refreshStatuses();
+          }}
+          onClose={() => setShowScan(false)}
+        />
+      )}
+
+      {editingAgent !== undefined && (
+        <AddEditModal
+          initial={editingAgent}
+          onClose={() => setEditingAgent(undefined)}
+          onSave={handleSaveAgent}
+        />
+      )}
+
+      {cliTarget && (
+        <CliLaunchModal
+          agent={cliTarget}
+          recentDirs={config.recent_dirs}
+          onLaunch={(dir) => handleCliLaunch(cliTarget, dir)}
+          onClose={() => setCliTarget(null)}
+        />
+      )}
+    </div>
+  );
+}
+
+export default App;

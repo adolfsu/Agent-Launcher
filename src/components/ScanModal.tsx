@@ -1,0 +1,215 @@
+import { open } from '@tauri-apps/plugin-dialog';
+import { CheckCircle2, FolderPlus, Loader2, RefreshCw, Trash2, X } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import type { ScanCandidate } from '../types/agent';
+
+interface ScanModalProps {
+  scanDirs: string[];
+  onUpdateScanDirs: (dirs: string[]) => Promise<void>;
+  onScan: () => Promise<ScanCandidate[]>;
+  onImport: (candidates: ScanCandidate[]) => Promise<void>;
+  onClose: () => void;
+}
+
+export function ScanModal({
+  scanDirs,
+  onUpdateScanDirs,
+  onScan,
+  onImport,
+  onClose,
+}: ScanModalProps) {
+  const [loading, setLoading] = useState(true);
+  const [candidates, setCandidates] = useState<ScanCandidate[]>([]);
+  const [selected, setSelected] = useState<Record<string, boolean>>({});
+  const [importing, setImporting] = useState(false);
+
+  const runScan = async () => {
+    setLoading(true);
+    try {
+      const list = await onScan();
+      setCandidates(list);
+      const initSelected: Record<string, boolean> = {};
+      list.forEach((c) => {
+        if (!c.already_added) {
+          initSelected[c.executable_path] = true;
+        }
+      });
+      setSelected(initSelected);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void runScan();
+  }, []);
+
+  const addDir = async () => {
+    const dir = await open({
+      directory: true,
+      multiple: false,
+      title: '添加自定义扫描目录',
+    });
+    if (typeof dir === 'string' && !scanDirs.includes(dir)) {
+      await onUpdateScanDirs([...scanDirs, dir]);
+      await runScan();
+    }
+  };
+
+  const removeDir = async (dir: string) => {
+    await onUpdateScanDirs(scanDirs.filter((d) => d !== dir));
+    await runScan();
+  };
+
+  const handleImport = async () => {
+    const chosen = candidates.filter((c) => !c.already_added && selected[c.executable_path]);
+    if (chosen.length === 0) {
+      onClose();
+      return;
+    }
+    setImporting(true);
+    try {
+      await onImport(chosen);
+      onClose();
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const newCount = candidates.filter((c) => !c.already_added && selected[c.executable_path]).length;
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
+      <div className="flex max-h-[85vh] w-full max-w-2xl flex-col rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl">
+        <div className="flex items-center justify-between">
+          <div>
+            <h2 className="text-lg font-semibold text-slate-100">扫描本机已安装的 Agent</h2>
+            <p className="mt-0.5 text-xs text-slate-400">
+              自动识别开始菜单、Microsoft Store、系统 PATH 及自定义目录中的常见 Agent
+            </p>
+          </div>
+          <button
+            onClick={onClose}
+            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+          >
+            <X className="h-5 w-5" />
+          </button>
+        </div>
+
+        {/* Scan Dirs */}
+        <div className="mt-4 rounded-xl border border-slate-800 bg-slate-950/60 p-3">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium text-slate-300">扫描目录</span>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={addDir}
+                className="inline-flex items-center gap-1 rounded-lg bg-slate-800 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-700"
+              >
+                <FolderPlus className="h-3.5 w-3.5" />
+                添加目录
+              </button>
+              <button
+                disabled={loading}
+                onClick={runScan}
+                className="inline-flex items-center gap-1 rounded-lg bg-indigo-600/20 px-2.5 py-1 text-xs text-indigo-300 hover:bg-indigo-600/30 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+                重新扫描
+              </button>
+            </div>
+          </div>
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {scanDirs.map((dir) => (
+              <span
+                key={dir}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900 px-2 py-1 font-mono text-[11px] text-slate-300"
+              >
+                {dir}
+                <button
+                  onClick={() => removeDir(dir)}
+                  className="text-slate-500 hover:text-rose-400"
+                  title="移除目录"
+                >
+                  <Trash2 className="h-3 w-3" />
+                </button>
+              </span>
+            ))}
+          </div>
+        </div>
+
+        {/* Candidates List */}
+        <div className="mt-4 flex-1 space-y-2 overflow-y-auto pr-1">
+          {loading ? (
+            <div className="flex flex-col items-center justify-center py-14 text-slate-400">
+              <Loader2 className="h-7 w-7 animate-spin text-indigo-400" />
+              <p className="mt-2 text-xs">正在扫描开始菜单、应用商店和系统目录...</p>
+            </div>
+          ) : candidates.length === 0 ? (
+            <div className="py-12 text-center text-xs text-slate-400">
+              未检测到内置特征库中的 Agent，你可以点击“添加目录”或使用“手动添加”。
+            </div>
+          ) : (
+            candidates.map((cand) => (
+              <label
+                key={`${cand.signature_id ?? cand.name}-${cand.executable_path}`}
+                className={`flex items-center justify-between gap-3 rounded-xl border p-3 transition ${
+                  cand.already_added
+                    ? 'border-slate-800/60 bg-slate-950/30 opacity-65'
+                    : 'cursor-pointer border-slate-800 bg-slate-950/70 hover:border-indigo-500/40'
+                }`}
+              >
+                <div className="flex min-w-0 items-center gap-3">
+                  {cand.already_added ? (
+                    <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+                  ) : (
+                    <input
+                      type="checkbox"
+                      checked={Boolean(selected[cand.executable_path])}
+                      onChange={(e) =>
+                        setSelected((prev) => ({
+                          ...prev,
+                          [cand.executable_path]: e.target.checked,
+                        }))
+                      }
+                      className="h-4 w-4 rounded border-slate-600 accent-indigo-500"
+                    />
+                  )}
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="text-sm font-medium text-slate-100">{cand.name}</span>
+                      <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">
+                        {cand.source}
+                      </span>
+                    </div>
+                    <p className="truncate font-mono text-[11px] text-slate-500">
+                      {cand.executable_path}
+                    </p>
+                  </div>
+                </div>
+                <span className="shrink-0 text-xs text-slate-400">
+                  {cand.already_added ? '已添加' : '可导入'}
+                </span>
+              </label>
+            ))
+          )}
+        </div>
+
+        <div className="mt-4 flex justify-end gap-2 border-t border-slate-800 pt-4">
+          <button
+            onClick={onClose}
+            className="rounded-xl border border-slate-700 px-4 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800"
+          >
+            关闭
+          </button>
+          <button
+            disabled={loading || importing || newCount === 0}
+            onClick={handleImport}
+            className="rounded-xl bg-indigo-600 px-5 py-2 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+          >
+            {importing ? '导入中...' : `导入选中项 (${newCount})`}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
