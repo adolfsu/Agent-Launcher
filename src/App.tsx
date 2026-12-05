@@ -1,14 +1,16 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { Bot, EyeOff, Plus, Radar, Search, Settings } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Bot, EyeOff, Layers, LayoutGrid, Plus, Radar, Search, Settings, Sparkles } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AddEditModal } from './components/AddEditModal';
 import { AgentCard } from './components/AgentCard';
 import { CliLaunchModal } from './components/CliLaunchModal';
 import { ScanModal } from './components/ScanModal';
 import { SettingsModal } from './components/SettingsModal';
+import { UpdateModal } from './components/UpdateModal';
 import { useLauncherUpdates } from './hooks/useLauncherUpdates';
 import type { AgentEntry, AgentStatus, LauncherConfig, ScanCandidate } from './types/agent';
+import { GROUP_ORDER } from './utils/agentVisuals';
 
 type FilterTab = 'all' | 'running' | 'pinned' | 'desktop' | 'cli' | 'service' | 'router';
 
@@ -34,6 +36,14 @@ export function App() {
   const [statuses, setStatuses] = useState<Record<string, AgentStatus>>({});
   const [search, setSearch] = useState('');
   const [tab, setTab] = useState<FilterTab>('all');
+  const [groupedView, setGroupedView] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('agent-launcher.grouped-view') !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
   const [hidingAll, setHidingAll] = useState(false);
   const [toast, setToast] = useState<{ msg: string; error?: boolean } | null>(null);
@@ -91,6 +101,43 @@ export function App() {
     }, 2000);
     return () => clearInterval(timer);
   }, [refreshStatuses]);
+
+  const anyModalOpen =
+    showScan || showSettings || editingAgent !== undefined || cliTarget !== null || (updates.promptOpen && Boolean(updates.available));
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (anyModalOpen) return;
+      const target = e.target as HTMLElement | null;
+      const inEditable =
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target?.isContentEditable;
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      } else if (!inEditable && e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [anyModalOpen]);
+
+  const toggleGroupedView = () => {
+    setGroupedView((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('agent-launcher.grouped-view', String(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
 
   const setAgentBusy = (id: string, val: boolean) => {
     setBusyIds((prev) => ({ ...prev, [id]: val }));
@@ -238,7 +285,8 @@ export function App() {
         return (
           a.name.toLowerCase().includes(q) ||
           a.description.toLowerCase().includes(q) ||
-          a.executable_path.toLowerCase().includes(q)
+          a.executable_path.toLowerCase().includes(q) ||
+          a.tags.some((t) => t.toLowerCase().includes(q))
         );
       })
       .sort((a, b) => {
@@ -249,6 +297,18 @@ export function App() {
         return a.name.localeCompare(b.name, 'zh-CN');
       });
   }, [config.agents, statuses, search, tab]);
+
+  const useSections = tab === 'all' && !search.trim() && groupedView;
+
+  const groupedSections = useMemo(() => {
+    if (!useSections) return [];
+    return GROUP_ORDER.map((group) => {
+      const items = filteredAgents.filter((a) =>
+        group.key === 'pinned' ? a.pinned : !a.pinned && a.kind === group.key,
+      );
+      return { ...group, items };
+    }).filter((section) => section.items.length > 0);
+  }, [filteredAgents, useSections]);
 
   const runningCount = useMemo(
     () => config.agents.filter((a) => statuses[a.id]?.running).length,
@@ -265,7 +325,14 @@ export function App() {
               <Bot className="h-5 w-5" />
             </div>
             <div>
-              <h1 className="text-lg font-bold tracking-tight text-slate-100">Agent 启动器</h1>
+              <div className="flex items-center gap-2">
+                <h1 className="text-lg font-bold tracking-tight text-slate-100">Agent 启动器</h1>
+                {updates.version && (
+                  <span className="rounded-md border border-slate-800 bg-slate-900 px-1.5 py-0.5 font-mono text-[11px] font-medium text-slate-400">
+                    v{updates.version}
+                  </span>
+                )}
+              </div>
               <p className="text-xs text-slate-400">
                 已纳管 <span className="font-medium text-slate-200">{config.agents.length}</span> 个
                 软件 ·{' '}
@@ -287,11 +354,23 @@ export function App() {
             <div className="relative">
               <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-500" />
               <input
+                ref={searchInputRef}
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="搜索名称、备注或路径..."
-                className="w-60 rounded-xl border border-slate-800 bg-slate-900 py-2 pr-3 pl-9 text-xs text-slate-100 outline-none transition focus:border-indigo-500"
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape' && search) {
+                    e.preventDefault();
+                    setSearch('');
+                  }
+                }}
+                placeholder="搜索名称、备注或标签..."
+                className="w-60 rounded-xl border border-slate-800 bg-slate-900 py-2 pr-14 pl-9 text-xs text-slate-100 outline-none transition focus:border-indigo-500"
               />
+              {!search && (
+                <kbd className="pointer-events-none absolute top-1/2 right-2.5 -translate-y-1/2 rounded border border-slate-700/80 bg-slate-800/80 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+                  Ctrl+K
+                </kbd>
+              )}
             </div>
 
             <button
@@ -310,14 +389,26 @@ export function App() {
               手动添加
             </button>
 
+            {updates.available && (
+              <button
+                type="button"
+                onClick={updates.openPrompt}
+                title={`点击查看 v${updates.available.version} 更新详情`}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-500/40 bg-indigo-500/15 px-3 py-2 text-xs font-medium text-indigo-200 transition hover:border-indigo-400/60 hover:bg-indigo-500/25"
+              >
+                <Sparkles className="h-3.5 w-3.5 text-indigo-300" />
+                新版 v{updates.available.version}
+              </button>
+            )}
+
             <button
               onClick={() => setShowSettings(true)}
               disabled={!configReady}
-              title="设置与更新" aria-label="设置与更新"
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900 p-2 text-slate-300 transition hover:border-slate-700 hover:bg-slate-800 hover:text-slate-100"
+              title="设置与更新"
+              aria-label="设置与更新"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900 p-2 text-slate-300 transition hover:border-slate-700 hover:bg-slate-800 hover:text-slate-100 disabled:opacity-50"
             >
               <Settings className="h-4 w-4" />
-              {updates.available && <span className="text-xs text-indigo-300">新版 v{updates.available.version}</span>}
             </button>
           </div>
         </div>
@@ -337,11 +428,28 @@ export function App() {
               {t.label}
             </button>
           ))}
-          <button type="button" onClick={handleHideAll} disabled={hidingAll}
-            title={config.hide_shortcut ? `隐藏全部窗口 (${config.hide_shortcut})` : '隐藏全部窗口'}
-            className="ml-auto inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-800 disabled:opacity-50">
-            <EyeOff className="h-3.5 w-3.5" />隐藏全部
-          </button>
+          <div className="ml-auto flex shrink-0 items-center gap-1">
+            {tab === 'all' && (
+              <button
+                type="button"
+                onClick={toggleGroupedView}
+                title={groupedView ? '切换为平铺视图' : '按类型分组展示'}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs transition ${
+                  groupedView
+                    ? 'bg-slate-800/90 text-indigo-300 hover:bg-slate-800'
+                    : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
+                }`}
+              >
+                {groupedView ? <Layers className="h-3.5 w-3.5" /> : <LayoutGrid className="h-3.5 w-3.5" />}
+                {groupedView ? '已分组' : '平铺'}
+              </button>
+            )}
+            <button type="button" onClick={handleHideAll} disabled={hidingAll}
+              title={config.hide_shortcut ? `隐藏全部窗口 (${config.hide_shortcut})` : '隐藏全部窗口'}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-800 disabled:opacity-50">
+              <EyeOff className="h-3.5 w-3.5" />隐藏全部
+            </button>
+          </div>
         </div>
       </header>
 
@@ -355,6 +463,40 @@ export function App() {
               <p className="mt-1 text-xs text-slate-500">
                 点击右上角“扫描本机”自动发现，或“手动添加”任意本地程序
               </p>
+            </div>
+          ) : useSections ? (
+            <div className="space-y-6">
+              {groupedSections.map((section) => (
+                <section key={section.key} aria-label={section.label}>
+                  <div className="mb-3 flex items-center gap-2">
+                    <h2 className="text-xs font-semibold tracking-wide text-slate-300">
+                      {section.label}
+                    </h2>
+                    <span className="rounded-md bg-slate-800/90 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+                      {section.items.length}
+                    </span>
+                    <div className="h-px flex-1 bg-slate-800/70" />
+                  </div>
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                    {section.items.map((agent) => (
+                      <AgentCard
+                        key={agent.id}
+                        agent={agent}
+                        status={statuses[agent.id]}
+                        busy={Boolean(busyIds[agent.id])}
+                        onStart={handleStart}
+                        onStop={handleStop}
+                        onRestart={handleRestart}
+                        onWindow={handleWindow}
+                        onTogglePin={handleTogglePin}
+                        onEdit={(a) => setEditingAgent(a)}
+                        onDelete={handleDelete}
+                        onOpenFolder={handleOpenFolder}
+                      />
+                    ))}
+                  </div>
+                </section>
+              ))}
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
@@ -440,6 +582,19 @@ export function App() {
             showNotice('已保存启动器设置');
           }}
           onClose={() => setShowSettings(false)}
+        />
+      )}
+
+      {updates.promptOpen && updates.available && (
+        <UpdateModal
+          update={updates.available}
+          fallbackNotice={updates.fallbackNotice}
+          busy={updates.busy}
+          progress={updates.progress}
+          error={updates.error}
+          onInstall={() => void updates.install()}
+          onSkip={() => void updates.skip()}
+          onDismiss={updates.dismissPrompt}
         />
       )}
     </div>

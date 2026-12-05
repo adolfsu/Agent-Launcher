@@ -51,3 +51,30 @@ export interface LauncherConfig {
   toggle_shortcut: string | null;
   hide_shortcut: string | null;
 }
+
+export type UpdateSource = 'cnb' | 'github';
+
+export interface UpdateInfo {
+  current_version: string;
+  version: string;
+  notes: string;
+  pub_date: string;
+  source: UpdateSource;
+}
+
+export interface UpdateCheckResult {
+  available: boolean;
+  current_version: string;
+  update: UpdateInfo | null;
+  fallback_notice: string | null;
+}
+
+export type UpdateProgressStage = 'started' | 'progress' | 'verifying' | 'restarting';
+
+export interface UpdateDownloadProgress {
+  stage: UpdateProgressStage;
+  downloaded: number;
+  total: number | null;
+  percent: number | null;
+  source: UpdateSource;
+}

@@ -1,3 +1,4 @@
+mod icons;
 mod models;
 mod process;
 mod registry;
@@ -98,6 +99,18 @@ fn apply_shortcuts(app: &AppHandle, cfg: &LauncherConfig) -> Result<(), String> 
 #[tauri::command]
 fn get_config(state: State<AppState>) -> LauncherConfig {
     state.config.lock().unwrap().clone()
+}
+
+#[tauri::command]
+async fn get_agent_icons(
+    state: State<'_, AppState>,
+    cache: State<'_, icons::IconCache>,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    let agents = state.config.lock().unwrap().agents.clone();
+    let cache = cache.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || icons::collect_agent_icons(&agents, &cache))
+        .await
+        .map_err(|e| format!("提取软件图标失败: {e}"))
 }
 
 #[tauri::command]
@@ -471,6 +484,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(updater::UpdaterState::default())
+        .manage(icons::IconCache::default())
         .manage(AppState {
             config: Mutex::new(initial_config),
         })
@@ -539,6 +553,7 @@ pub fn run() {
             updater::install_update,
             set_skipped_version,
             get_config,
+            get_agent_icons,
             get_statuses,
             set_agent_window,
             hide_all_windows,

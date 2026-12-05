@@ -16,6 +16,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import type { AgentEntry, AgentStatus } from '../types/agent';
+import { getAgentVisualTheme } from '../utils/agentVisuals';
 
 interface AgentCardProps {
   agent: AgentEntry;
@@ -56,56 +57,82 @@ export function AgentCard({
   const windowState = status?.window_state ?? 'none';
   const meta = kindMeta[agent.kind] ?? kindMeta.custom;
   const KindIcon = meta.Icon;
+  const theme = getAgentVisualTheme(agent);
 
   return (
     <div
-      className={`group relative flex flex-col justify-between rounded-2xl border p-4 transition-all duration-200 ${
+      className={`group relative flex flex-col justify-between overflow-hidden rounded-2xl border p-4 pl-5 transition-all duration-200 ${
         running
           ? 'border-emerald-500/35 bg-slate-900/90 shadow-lg shadow-emerald-950/20'
           : 'border-slate-800/90 bg-slate-900/60 hover:border-slate-700 hover:bg-slate-900/85'
       }`}
     >
+      {/* Left Brand Accent Bar */}
+      <span
+        aria-hidden="true"
+        className={`pointer-events-none absolute top-3 bottom-3 left-0 w-1 rounded-r-full transition-opacity ${theme.accentBarClass} ${
+          running ? 'opacity-100' : 'opacity-65 group-hover:opacity-95'
+        }`}
+      />
+
       <div>
         {/* Header */}
         <div className="flex items-start justify-between gap-2">
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-2">
+          <div className="flex min-w-0 flex-1 items-start gap-3">
+            {/* Brand Monogram Tile + Kind Corner Badge */}
+            <div className="relative shrink-0">
+              <div
+                className={`flex h-10 w-10 items-center justify-center rounded-xl font-mono text-sm font-bold tracking-tight ring-1 ${theme.badgeClass}`}
+                aria-hidden="true"
+              >
+                {theme.monogram}
+              </div>
               <span
-                className={`inline-block h-2.5 w-2.5 shrink-0 rounded-full ${
-                  running ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]' : 'bg-slate-600'
-                }`}
-              />
+                title={meta.label}
+                className="absolute -right-1 -bottom-1 flex h-4.5 w-4.5 items-center justify-center rounded-md border border-slate-900 bg-slate-800 text-slate-200 shadow-sm"
+              >
+                <KindIcon className="h-2.5 w-2.5" />
+              </span>
+              {running && (
+                <span
+                  title="运行中"
+                  className="absolute -top-0.5 -right-0.5 h-2.5 w-2.5 rounded-full bg-emerald-400 ring-2 ring-slate-900 shadow-[0_0_8px_rgba(52,211,153,0.9)]"
+                />
+              )}
+            </div>
+
+            <div className="min-w-0 flex-1">
               <h3 className="truncate text-base font-semibold text-slate-100" title={agent.name}>
                 {agent.name}
               </h3>
-            </div>
 
-            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-              <span
-                className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium ${meta.color}`}
-              >
-                <KindIcon className="h-3 w-3" />
-                {meta.label}
-              </span>
+              <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                <span
+                  className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-medium ${meta.color}`}
+                >
+                  <KindIcon className="h-3 w-3" />
+                  {meta.label}
+                </span>
 
-              {running ? (
-                <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
-                  运行中 · {status?.memory_mb ?? 0} MB
-                  {windowState === 'hidden' && ' · 窗口已隐藏'}
-                  {(status?.instance_count ?? 0) > 1 && ` · ${status?.instance_count} 实例`}
-                </span>
-              ) : (
-                <span className="inline-flex items-center rounded-md bg-slate-800 px-2 py-0.5 text-[11px] text-slate-400">
-                  {windowState === 'hidden' ? '已停止 · 窗口已隐藏' : '已停止'}
-                </span>
-              )}
+                {running ? (
+                  <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
+                    运行中 · {status?.memory_mb ?? 0} MB
+                    {windowState === 'hidden' && ' · 窗口已隐藏'}
+                    {(status?.instance_count ?? 0) > 1 && ` · ${status?.instance_count} 实例`}
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center rounded-md bg-slate-800 px-2 py-0.5 text-[11px] text-slate-400">
+                    {windowState === 'hidden' ? '已停止 · 窗口已隐藏' : '已停止'}
+                  </span>
+                )}
+              </div>
             </div>
           </div>
 
           <button
             onClick={() => onTogglePin(agent)}
             title={agent.pinned ? '取消置顶' : '置顶常用'}
-            className={`rounded-lg p-1.5 transition-colors ${
+            className={`shrink-0 rounded-lg p-1.5 transition-colors ${
               agent.pinned
                 ? 'bg-indigo-500/20 text-indigo-300'
                 : 'text-slate-500 hover:bg-slate-800 hover:text-slate-300'
@@ -116,7 +143,7 @@ export function AgentCard({
         </div>
 
         {/* Description & Path */}
-        <p className="mt-3 line-clamp-2 min-h-[2.25rem] text-xs leading-relaxed text-slate-400">
+        <p className="mt-3 line-clamp-2 min-h-[2.25rem] text-xs leading-relaxed text-slate-300/90">
           {agent.description || '暂无备注说明'}
         </p>
 
