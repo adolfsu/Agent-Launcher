@@ -1,18 +1,24 @@
 mod models;
 mod process;
 mod registry;
+mod replacement;
 mod scanner;
 mod storage;
+mod updater;
+mod windows;
 
 use models::{AgentEntry, AgentStatus, LauncherConfig, ScanCandidate};
 use std::sync::Mutex;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager, State, WindowEvent,
+    AppHandle, Emitter, Manager, State, WindowEvent,
 };
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+use tauri_plugin_autostart::ManagerExt;
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use uuid::Uuid;
+
+const SILENT_START_ARG: &str = "--silent";
 
 struct AppState {
     config: Mutex<LauncherConfig>,
@@ -42,21 +48,51 @@ fn toggle_main_window(app: &AppHandle) {
     }
 }
 
-fn apply_global_shortcut(app: &AppHandle, shortcut: Option<&str>) -> Result<(), String> {
-    let gs = app.global_shortcut();
-    let _ = gs.unregister_all();
-    if let Some(sc) = shortcut {
-        let trimmed = sc.trim();
-        if !trimmed.is_empty() {
-            gs.register(trimmed).map_err(|e| {
-                format!(
-                    "无法注册快捷键「{}」（可能格式不支持或已被其他软件占用）: {}",
-                    trimmed, e
-                )
-            })?;
+fn register_shortcut(app: &AppHandle, value: &str, hide_all: bool) -> Result<(), String> {
+    app.global_shortcut()
+        .on_shortcut(value, move |app, _, event| {
+            if event.state() != ShortcutState::Pressed {
+                return;
+            }
+            if hide_all {
+                let app = app.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let agents = app
+                        .state::<AppState>()
+                        .config
+                        .lock()
+                        .unwrap()
+                        .agents
+                        .clone();
+                    if let Err(err) = windows::hide_all(&agents) {
+                        let _ = app.emit("window-action-error", err);
+                    }
+                });
+            } else {
+                toggle_main_window(app);
+            }
+        })
+        .map_err(|e| format!("无法注册快捷键「{value}」（可能已被占用）：{e}"))
+}
+
+fn apply_shortcuts(app: &AppHandle, cfg: &LauncherConfig) -> Result<(), String> {
+    app.global_shortcut()
+        .unregister_all()
+        .map_err(|e| e.to_string())?;
+    // Register independently: at startup an occupied key must not disable the other action.
+    let mut errors = Vec::new();
+    for (key, hide) in [(&cfg.toggle_shortcut, false), (&cfg.hide_shortcut, true)] {
+        if let Some(value) = key {
+            if let Err(err) = register_shortcut(app, value, hide) {
+                errors.push(err);
+            }
         }
     }
-    Ok(())
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("；"))
+    }
 }
 
 #[tauri::command]
@@ -67,7 +103,37 @@ fn get_config(state: State<AppState>) -> LauncherConfig {
 #[tauri::command]
 fn get_statuses(state: State<AppState>) -> Vec<AgentStatus> {
     let cfg = state.config.lock().unwrap().clone();
-    process::get_agent_statuses(&cfg.agents)
+    let mut statuses = process::get_agent_statuses(&cfg.agents);
+    windows::fill_states(&cfg.agents, &mut statuses);
+    statuses
+}
+
+#[tauri::command]
+async fn set_agent_window(
+    state: State<'_, AppState>,
+    id: String,
+    show: bool,
+) -> Result<usize, String> {
+    let agent = state
+        .config
+        .lock()
+        .unwrap()
+        .agents
+        .iter()
+        .find(|a| a.id == id)
+        .cloned()
+        .ok_or_else(|| "未找到该软件".to_string())?;
+    tauri::async_runtime::spawn_blocking(move || windows::set_agent_window(&agent, show))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn hide_all_windows(state: State<'_, AppState>) -> Result<usize, String> {
+    let agents = state.config.lock().unwrap().agents.clone();
+    tauri::async_runtime::spawn_blocking(move || windows::hide_all(&agents))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -84,7 +150,8 @@ fn import_candidates(
     let mut cfg = state.config.lock().unwrap();
     for cand in candidates {
         let exists = cfg.agents.iter().any(|a| {
-            a.executable_path.eq_ignore_ascii_case(&cand.executable_path)
+            a.executable_path
+                .eq_ignore_ascii_case(&cand.executable_path)
                 || (a.signature_id.is_some() && a.signature_id == cand.signature_id)
         });
         if !exists {
@@ -143,7 +210,10 @@ fn toggle_pin(state: State<AppState>, id: String) -> Result<LauncherConfig, Stri
 }
 
 #[tauri::command]
-fn update_scan_dirs(state: State<AppState>, scan_dirs: Vec<String>) -> Result<LauncherConfig, String> {
+fn update_scan_dirs(
+    state: State<AppState>,
+    scan_dirs: Vec<String>,
+) -> Result<LauncherConfig, String> {
     let mut cfg = state.config.lock().unwrap();
     cfg.scan_dirs = scan_dirs;
     storage::save_config(&cfg)?;
@@ -151,25 +221,89 @@ fn update_scan_dirs(state: State<AppState>, scan_dirs: Vec<String>) -> Result<La
 }
 
 #[tauri::command]
-fn update_toggle_shortcut(
+fn get_autostart_enabled(app: AppHandle) -> Result<bool, String> {
+    app.autolaunch()
+        .is_enabled()
+        .map_err(|e| format!("读取开机启动状态失败: {}", e))
+}
+
+fn apply_autostart(app: &AppHandle, enabled: bool) -> Result<(), String> {
+    let manager = app.autolaunch();
+    let result = if enabled {
+        manager.enable()
+    } else {
+        manager.disable()
+    };
+    result.map_err(|e| format!("更新开机启动设置失败: {}", e))
+}
+
+#[tauri::command]
+fn update_settings(
     app: AppHandle,
     state: State<AppState>,
     shortcut: Option<String>,
+    hide_shortcut: Option<String>,
+    autostart: bool,
+    auto_check_update: Option<bool>,
 ) -> Result<LauncherConfig, String> {
-    let normalized = shortcut
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
     let mut cfg = state.config.lock().unwrap();
-    let previous = cfg.toggle_shortcut.clone();
+    let normalize = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let mut next = cfg.clone();
+    if let Some(auto) = auto_check_update {
+        next.auto_check_update = auto;
+    }
+    next.toggle_shortcut = normalize(shortcut);
+    next.hide_shortcut = normalize(hide_shortcut);
+    if let (Some(panel), Some(hide)) = (&next.toggle_shortcut, &next.hide_shortcut) {
+        let parse = |key: &str| {
+            key.parse::<Shortcut>()
+                .map_err(|e| format!("无效快捷键「{key}」：{e}"))
+        };
+        if parse(panel)? == parse(hide)? {
+            return Err("面板和隐藏全部需要使用不同的快捷键".into());
+        }
+    }
+    let previous_autostart = get_autostart_enabled(app.clone())?;
 
-    if let Err(err) = apply_global_shortcut(&app, normalized.as_deref()) {
-        let _ = apply_global_shortcut(&app, previous.as_deref());
+    if let Err(err) = apply_shortcuts(&app, &next) {
+        let _ = apply_shortcuts(&app, &cfg);
         return Err(err);
     }
 
-    cfg.toggle_shortcut = normalized;
-    storage::save_config(&cfg)?;
+    // Persist only after both system settings succeed, and restore them on failure.
+    let result = if previous_autostart != autostart {
+        apply_autostart(&app, autostart)
+    } else {
+        Ok(())
+    }
+    .and_then(|_| storage::save_config(&next));
+    if let Err(mut err) = result {
+        if previous_autostart != autostart {
+            if let Err(restore_err) = apply_autostart(&app, previous_autostart) {
+                err.push_str(&format!("；恢复开机启动设置失败: {}", restore_err));
+            }
+        }
+        if let Err(restore_err) = apply_shortcuts(&app, &cfg) {
+            err.push_str(&format!("；恢复快捷键失败: {}", restore_err));
+        }
+        return Err(err);
+    }
+    *cfg = next;
+    Ok(cfg.clone())
+}
+
+#[tauri::command]
+fn set_skipped_version(
+    state: State<AppState>,
+    version: Option<String>,
+) -> Result<LauncherConfig, String> {
+    let mut cfg = state.config.lock().unwrap();
+    let mut next = cfg.clone();
+    next.skipped_version = version
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    storage::save_config(&next)?;
+    *cfg = next;
     Ok(cfg.clone())
 }
 
@@ -180,12 +314,33 @@ fn set_shortcut_suspended(
     suspended: bool,
 ) -> Result<(), String> {
     if suspended {
-        let _ = app.global_shortcut().unregister_all();
+        app.global_shortcut()
+            .unregister_all()
+            .map_err(|e| e.to_string())?;
     } else {
         let cfg = state.config.lock().unwrap();
-        let _ = apply_global_shortcut(&app, cfg.toggle_shortcut.as_deref());
+        apply_shortcuts(&app, &cfg)?;
     }
     Ok(())
+}
+
+#[tauri::command]
+fn shortcut_warning(app: AppHandle, state: State<AppState>) -> Option<String> {
+    let cfg = state.config.lock().unwrap();
+    let mut keys = std::collections::HashSet::new();
+    for value in [&cfg.toggle_shortcut, &cfg.hide_shortcut]
+        .into_iter()
+        .flatten()
+    {
+        if !app.global_shortcut().is_registered(value.as_str())
+            || !value
+                .parse::<Shortcut>()
+                .is_ok_and(|key| keys.insert(key.id()))
+        {
+            return Some(format!("快捷键「{value}」未生效，请更换组合后保存"));
+        }
+    }
+    None
 }
 
 #[tauri::command]
@@ -272,6 +427,12 @@ fn open_agent_folder(state: State<AppState>, id: String) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if replacement::wait_for_previous().is_err() {
+        return;
+    }
+    let silent_start = std::env::args_os()
+        .skip(1)
+        .any(|arg| arg == SILENT_START_ARG);
     let first_run = !storage::config_exists();
     let mut initial_config = storage::load_config();
 
@@ -297,19 +458,19 @@ pub fn run() {
         let _ = storage::save_config(&initial_config);
     }
 
-    let initial_shortcut = initial_config.toggle_shortcut.clone();
-
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if !args.iter().skip(1).any(|arg| arg == SILENT_START_ARG) {
+                show_main_window(app);
+            }
+        }))
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec![SILENT_START_ARG]),
+        ))
         .plugin(tauri_plugin_dialog::init())
-        .plugin(
-            tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, _shortcut, event| {
-                    if event.state() == ShortcutState::Pressed {
-                        toggle_main_window(app);
-                    }
-                })
-                .build(),
-        )
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .manage(updater::UpdaterState::default())
         .manage(AppState {
             config: Mutex::new(initial_config),
         })
@@ -322,20 +483,22 @@ pub fn run() {
                 )?;
             }
 
-            if let Some(ref sc) = initial_shortcut {
-                if let Err(e) = apply_global_shortcut(app.handle(), Some(sc)) {
-                    log::warn!("Initial global shortcut registration failed: {}", e);
-                }
+            if let Err(e) = apply_shortcuts(
+                app.handle(),
+                &app.state::<AppState>().config.lock().unwrap(),
+            ) {
+                log::warn!("Initial global shortcut registration failed: {}", e);
             }
 
-            let show_item = MenuItem::with_id(app, "show", "打开 Agent 启动器", true, None::<&str>)?;
+            let show_item =
+                MenuItem::with_id(app, "show", "打开 Agent 启动器", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
 
             let _tray = TrayIconBuilder::new()
                 .icon(app.default_window_icon().unwrap().clone())
                 .menu(&menu)
-                .tooltip("Agent Launcher")
+                .tooltip(format!("Agent Launcher v{}", app.package_info().version))
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => {
                         show_main_window(app);
@@ -357,6 +520,11 @@ pub fn run() {
                 })
                 .build(app)?;
 
+            // The window starts hidden so an automatic launch never flashes on screen.
+            if !silent_start {
+                show_main_window(app.handle());
+            }
+
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -366,15 +534,23 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            updater::get_app_version,
+            updater::check_for_update,
+            updater::install_update,
+            set_skipped_version,
             get_config,
             get_statuses,
+            set_agent_window,
+            hide_all_windows,
+            shortcut_warning,
             scan_system,
             import_candidates,
             upsert_agent,
             delete_agent,
             toggle_pin,
             update_scan_dirs,
-            update_toggle_shortcut,
+            get_autostart_enabled,
+            update_settings,
             set_shortcut_suspended,
             get_config_file_path,
             start_agent,

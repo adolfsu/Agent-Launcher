@@ -1,10 +1,13 @@
 import {
   FolderOpen,
+  Eye,
+  EyeOff,
   Monitor,
   Pencil,
   Pin,
   Play,
   RotateCw,
+  Route,
   Server,
   Skull,
   Square,
@@ -21,6 +24,7 @@ interface AgentCardProps {
   onStart: (agent: AgentEntry) => void;
   onStop: (agent: AgentEntry, force: boolean) => void;
   onRestart: (agent: AgentEntry) => void;
+  onWindow: (agent: AgentEntry, show: boolean) => void;
   onTogglePin: (agent: AgentEntry) => void;
   onEdit: (agent: AgentEntry) => void;
   onDelete: (agent: AgentEntry) => void;
@@ -31,6 +35,7 @@ const kindMeta = {
   desktop: { label: '桌面端', Icon: Monitor, color: 'bg-sky-500/15 text-sky-300 border-sky-500/25' },
   cli: { label: 'CLI', Icon: Terminal, color: 'bg-violet-500/15 text-violet-300 border-violet-500/25' },
   service: { label: '服务', Icon: Server, color: 'bg-amber-500/15 text-amber-300 border-amber-500/25' },
+  router: { label: '中转 / 路由', Icon: Route, color: 'bg-teal-500/15 text-teal-300 border-teal-500/25' },
   custom: { label: '自定义', Icon: Wrench, color: 'bg-slate-500/20 text-slate-300 border-slate-500/30' },
 };
 
@@ -41,12 +46,14 @@ export function AgentCard({
   onStart,
   onStop,
   onRestart,
+  onWindow,
   onTogglePin,
   onEdit,
   onDelete,
   onOpenFolder,
 }: AgentCardProps) {
   const running = status?.running ?? false;
+  const windowState = status?.window_state ?? 'none';
   const meta = kindMeta[agent.kind] ?? kindMeta.custom;
   const KindIcon = meta.Icon;
 
@@ -84,11 +91,12 @@ export function AgentCard({
               {running ? (
                 <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
                   运行中 · {status?.memory_mb ?? 0} MB
+                  {windowState === 'hidden' && ' · 窗口已隐藏'}
                   {(status?.instance_count ?? 0) > 1 && ` · ${status?.instance_count} 实例`}
                 </span>
               ) : (
                 <span className="inline-flex items-center rounded-md bg-slate-800 px-2 py-0.5 text-[11px] text-slate-400">
-                  已停止
+                  {windowState === 'hidden' ? '已停止 · 窗口已隐藏' : '已停止'}
                 </span>
               )}
             </div>
@@ -121,8 +129,24 @@ export function AgentCard({
       </div>
 
       {/* Controls */}
-      <div className="mt-4 flex items-center justify-between gap-2 border-t border-slate-800/80 pt-3">
-        <div className="flex items-center gap-1.5">
+      <div className="mt-4 space-y-2 border-t border-slate-800/80 pt-3">
+        <div className="flex flex-wrap items-center gap-1.5 whitespace-nowrap">
+          {(running || windowState !== 'none') && (
+            <>
+              <button type="button" disabled={busy || windowState === 'none'}
+                title={windowState === 'none' ? '无可操作的独立窗口' : '激活窗口'}
+                aria-label="激活窗口" onClick={() => onWindow(agent, true)}
+                className="inline-flex items-center gap-1 rounded-lg bg-indigo-600/20 px-2 py-1.5 text-xs text-indigo-300 hover:bg-indigo-600/35 disabled:opacity-40">
+                <Eye className="h-3.5 w-3.5" />激活
+              </button>
+              <button type="button" disabled={busy || windowState !== 'visible'}
+                title={windowState === 'none' ? '无可操作的独立窗口' : windowState === 'hidden' ? '窗口已隐藏' : '隐藏窗口'}
+                aria-label="隐藏窗口" onClick={() => onWindow(agent, false)}
+                className="inline-flex items-center gap-1 rounded-lg bg-slate-800 px-2 py-1.5 text-xs text-slate-200 hover:bg-slate-700 disabled:opacity-40">
+                <EyeOff className="h-3.5 w-3.5" />隐藏
+              </button>
+            </>
+          )}
           {!running ? (
             <button
               disabled={busy}
@@ -152,14 +176,6 @@ export function AgentCard({
                 <RotateCw className="h-3.5 w-3.5" />
                 重启
               </button>
-              <button
-                disabled={busy}
-                onClick={() => onStop(agent, true)}
-                title="强制结束进程树 (用于关不掉的后台残留)"
-                className="rounded-xl p-1.5 text-slate-400 transition hover:bg-rose-500/20 hover:text-rose-300 disabled:opacity-50"
-              >
-                <Skull className="h-3.5 w-3.5" />
-              </button>
               {agent.kind === 'cli' && (
                 <button
                   disabled={busy}
@@ -174,7 +190,17 @@ export function AgentCard({
           )}
         </div>
 
-        <div className="flex items-center gap-1">
+        <div className="flex items-center justify-end gap-1">
+          {running && (
+            <button
+              disabled={busy}
+              onClick={() => onStop(agent, true)}
+              title="强制结束进程树 (用于关不掉的后台残留)"
+              className="rounded-xl p-1.5 text-slate-400 transition hover:bg-rose-500/20 hover:text-rose-300 disabled:opacity-50"
+            >
+              <Skull className="h-3.5 w-3.5" />
+            </button>
+          )}
           {!agent.executable_path.startsWith('shell:') && (
             <button
               onClick={() => onOpenFolder(agent)}

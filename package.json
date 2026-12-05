@@ -1,9 +1,12 @@
 {
   "name": "agent-launcher",
   "private": true,
-  "version": "0.1.1",
+  "version": "0.2.0",
   "type": "module",
   "scripts": {
+    "version:bump": "node scripts/bump-version.mjs",
+    "release:key": "node scripts/release-key.mjs",
+    "release:prepare": "node scripts/generate-latest-json.mjs",
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "oxlint",

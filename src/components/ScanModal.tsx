@@ -83,9 +83,9 @@ export function ScanModal({
       <div className="flex max-h-[85vh] w-full max-w-2xl flex-col rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl">
         <div className="flex items-center justify-between">
           <div>
-            <h2 className="text-lg font-semibold text-slate-100">扫描本机已安装的 Agent</h2>
+            <h2 className="text-lg font-semibold text-slate-100">扫描本机软件</h2>
             <p className="mt-0.5 text-xs text-slate-400">
-              自动识别开始菜单、Microsoft Store、系统 PATH 及自定义目录中的常见 Agent
+              自动识别开始菜单、Microsoft Store、系统 PATH 及自定义目录中的 Agent 和中转软件
             </p>
           </div>
           <button

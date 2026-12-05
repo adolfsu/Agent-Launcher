@@ -118,13 +118,14 @@ export function AddEditModal({ initial, onClose, onSave }: AddEditModalProps) {
                   const val = e.target.value as AgentKind;
                   setKind(val);
                   if (val === 'cli') setLaunchMode('cli_terminal');
-                  else if (val === 'desktop') setLaunchMode('executable');
+                  else if (val === 'desktop' || val === 'router') setLaunchMode('executable');
                 }}
                 className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100 outline-none focus:border-indigo-500"
               >
                 <option value="desktop">桌面端</option>
                 <option value="cli">CLI 命令行</option>
                 <option value="service">本地服务</option>
+                <option value="router">中转 / 路由</option>
                 <option value="custom">自定义</option>
               </select>
             </div>

@@ -63,7 +63,7 @@ Get-AppxPackage | Where-Object {{ $_.Name -match 'Codex|ChatGPT|Claude|Antigravi
 }}
 
 # 3. CLI commands in PATH
-$cliNames = @('claude', 'agy', 'codex', 'gemini', 'opencode', 'aider', 'goose', 'qwen', 'ollama', 'openclaw')
+$cliNames = @('claude', 'agy', 'codex', 'gemini', 'opencode', 'aider', 'goose', 'qwen', 'ollama', 'openclaw', 'cc-switch', 'ccswitch', 'magpie')
 foreach ($cmdName in $cliNames) {{
     $cmd = Get-Command $cmdName -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($cmd -and $cmd.Source) {{
@@ -80,7 +80,7 @@ foreach ($cmdName in $cliNames) {{
 $scanDirs = ConvertFrom-Json '{dirs_json}'
 foreach ($dir in $scanDirs) {{
     if ($dir -and (Test-Path $dir)) {{
-        Get-ChildItem -Path $dir -Directory -ErrorAction SilentlyContinue | ForEach-Object {{
+        @((Get-Item -LiteralPath $dir)) + @(Get-ChildItem -LiteralPath $dir -Directory) | ForEach-Object {{
             $sub = $_.FullName
             Get-ChildItem -Path $sub -Filter *.exe -File -ErrorAction SilentlyContinue | ForEach-Object {{
                 $results += [PSCustomObject]@{{
@@ -94,7 +94,13 @@ foreach ($dir in $scanDirs) {{
     }}
 }}
 
-$results | ConvertTo-Json -Compress -Depth 3
+$results | Where-Object {{
+    # The AI router and an unrelated screen scaler are both distributed as Magpie.exe.
+    if ([IO.Path]::GetFileName($_.path) -ieq 'magpie.exe') {{
+        $info = (Get-Item -LiteralPath $_.path).VersionInfo
+        $info.CompanyName -ieq 'magpie' -or $info.LegalCopyright -match 'yetone'
+    }} else {{ $true }}
+}} | ConvertTo-Json -Compress -Depth 3
 "#,
         dirs_json = dirs_json.replace('\'', "''")
     );
@@ -203,7 +209,7 @@ pub fn scan_agents(scan_dirs: &[String], existing_agents: &[AgentEntry]) -> Vec<
             seen_keys.insert(dedup_key);
 
             let already_added = existing_sigs.contains(sig.id) || existing_paths.contains(&lower_path);
-            let working_dir = if item.kind_hint == "cli" {
+            let working_dir = if item.kind_hint == "cli" && sig.kind != crate::models::AgentKind::Router {
                 std::env::var("USERPROFILE").ok()
             } else {
                 std::path::Path::new(&item.path)

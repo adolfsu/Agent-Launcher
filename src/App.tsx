@@ -1,14 +1,16 @@
 import { invoke } from '@tauri-apps/api/core';
-import { Bot, Plus, Radar, Search, Settings } from 'lucide-react';
+import { listen } from '@tauri-apps/api/event';
+import { Bot, EyeOff, Plus, Radar, Search, Settings } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AddEditModal } from './components/AddEditModal';
 import { AgentCard } from './components/AgentCard';
 import { CliLaunchModal } from './components/CliLaunchModal';
 import { ScanModal } from './components/ScanModal';
 import { SettingsModal } from './components/SettingsModal';
+import { useLauncherUpdates } from './hooks/useLauncherUpdates';
 import type { AgentEntry, AgentStatus, LauncherConfig, ScanCandidate } from './types/agent';
 
-type FilterTab = 'all' | 'running' | 'pinned' | 'desktop' | 'cli' | 'service';
+type FilterTab = 'all' | 'running' | 'pinned' | 'desktop' | 'cli' | 'service' | 'router';
 
 const filterTabs: { id: FilterTab; label: string }[] = [
   { id: 'all', label: '全部' },
@@ -17,23 +19,29 @@ const filterTabs: { id: FilterTab; label: string }[] = [
   { id: 'desktop', label: '桌面端' },
   { id: 'cli', label: 'CLI' },
   { id: 'service', label: '服务' },
+  { id: 'router', label: '中转 / 路由' },
 ];
 
 export function App() {
   const [config, setConfig] = useState<LauncherConfig>({
+    auto_check_update: true, skipped_version: null,
     agents: [],
     scan_dirs: [],
     recent_dirs: [],
     toggle_shortcut: 'Alt+Shift+A',
+    hide_shortcut: 'Ctrl+Alt+H',
   });
   const [statuses, setStatuses] = useState<Record<string, AgentStatus>>({});
   const [search, setSearch] = useState('');
   const [tab, setTab] = useState<FilterTab>('all');
   const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
+  const [hidingAll, setHidingAll] = useState(false);
   const [toast, setToast] = useState<{ msg: string; error?: boolean } | null>(null);
 
   const [showScan, setShowScan] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [configReady, setConfigReady] = useState(false);
+  const updates = useLauncherUpdates(config, configReady, setConfig);
   const [editingAgent, setEditingAgent] = useState<AgentEntry | null | undefined>(undefined);
   const [cliTarget, setCliTarget] = useState<AgentEntry | null>(null);
 
@@ -61,6 +69,7 @@ export function App() {
     try {
       const cfg = await invoke<LauncherConfig>('get_config');
       setConfig(cfg);
+      setConfigReady(true);
       await refreshStatuses();
     } catch (e) {
       showNotice(`加载配置失败: ${String(e)}`, true);
@@ -70,6 +79,11 @@ export function App() {
   useEffect(() => {
     void loadConfig();
   }, [loadConfig]);
+
+  useEffect(() => {
+    const unlisten = listen<string>('window-action-error', ({ payload }) => showNotice(payload, true));
+    return () => { void unlisten.then((remove) => remove()).catch(() => {}); };
+  }, [showNotice]);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -158,6 +172,31 @@ export function App() {
     }
   };
 
+  const handleWindow = async (agent: AgentEntry, show: boolean) => {
+    setAgentBusy(agent.id, true);
+    try {
+      await invoke('set_agent_window', { id: agent.id, show });
+    } catch (e) {
+      showNotice(String(e), true);
+    } finally {
+      await refreshStatuses();
+      setAgentBusy(agent.id, false);
+    }
+  };
+
+  const handleHideAll = async () => {
+    setHidingAll(true);
+    try {
+      const count = await invoke<number>('hide_all_windows');
+      showNotice(count ? `已隐藏 ${count} 个窗口` : '没有需要隐藏的窗口');
+    } catch (e) {
+      showNotice(String(e), true);
+    } finally {
+      await refreshStatuses();
+      setHidingAll(false);
+    }
+  };
+
   const handleDelete = async (agent: AgentEntry) => {
     try {
       const cfg = await invoke<LauncherConfig>('delete_agent', { id: agent.id });
@@ -193,6 +232,7 @@ export function App() {
         if (tab === 'desktop' && a.kind !== 'desktop') return false;
         if (tab === 'cli' && a.kind !== 'cli') return false;
         if (tab === 'service' && a.kind !== 'service') return false;
+        if (tab === 'router' && a.kind !== 'router') return false;
 
         if (!q) return true;
         return (
@@ -228,7 +268,7 @@ export function App() {
               <h1 className="text-lg font-bold tracking-tight text-slate-100">Agent 启动器</h1>
               <p className="text-xs text-slate-400">
                 已纳管 <span className="font-medium text-slate-200">{config.agents.length}</span> 个
-                Agent ·{' '}
+                软件 ·{' '}
                 <span className="font-medium text-emerald-400">{runningCount}</span> 个运行中
                 {config.toggle_shortcut && (
                   <>
@@ -272,10 +312,12 @@ export function App() {
 
             <button
               onClick={() => setShowSettings(true)}
-              title="设置全局快捷键与配置"
+              disabled={!configReady}
+              title="设置与更新" aria-label="设置与更新"
               className="inline-flex items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900 p-2 text-slate-300 transition hover:border-slate-700 hover:bg-slate-800 hover:text-slate-100"
             >
               <Settings className="h-4 w-4" />
+              {updates.available && <span className="text-xs text-indigo-300">新版 v{updates.available.version}</span>}
             </button>
           </div>
         </div>
@@ -295,6 +337,11 @@ export function App() {
               {t.label}
             </button>
           ))}
+          <button type="button" onClick={handleHideAll} disabled={hidingAll}
+            title={config.hide_shortcut ? `隐藏全部窗口 (${config.hide_shortcut})` : '隐藏全部窗口'}
+            className="ml-auto inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-800 disabled:opacity-50">
+            <EyeOff className="h-3.5 w-3.5" />隐藏全部
+          </button>
         </div>
       </header>
 
@@ -304,7 +351,7 @@ export function App() {
           {filteredAgents.length === 0 ? (
             <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-800 py-20 text-center">
               <Bot className="h-10 w-10 text-slate-600" />
-              <p className="mt-3 text-sm font-medium text-slate-300">当前筛选下没有 Agent</p>
+              <p className="mt-3 text-sm font-medium text-slate-300">当前筛选下没有软件</p>
               <p className="mt-1 text-xs text-slate-500">
                 点击右上角“扫描本机”自动发现，或“手动添加”任意本地程序
               </p>
@@ -320,6 +367,7 @@ export function App() {
                   onStart={handleStart}
                   onStop={handleStop}
                   onRestart={handleRestart}
+                  onWindow={handleWindow}
                   onTogglePin={handleTogglePin}
                   onEdit={(a) => setEditingAgent(a)}
                   onDelete={handleDelete}
@@ -383,14 +431,13 @@ export function App() {
       {showSettings && (
         <SettingsModal
           currentShortcut={config.toggle_shortcut}
-          onSaveShortcut={async (shortcut) => {
-            const cfg = await invoke<LauncherConfig>('update_toggle_shortcut', { shortcut });
+          currentHideShortcut={config.hide_shortcut}
+          currentAutoCheck={config.auto_check_update}
+          updates={updates}
+          onSaveSettings={async (shortcut, hideShortcut, autostart, autoCheckUpdate) => {
+            const cfg = await invoke<LauncherConfig>('update_settings', { shortcut, hideShortcut, autostart, autoCheckUpdate });
             setConfig(cfg);
-            showNotice(
-              cfg.toggle_shortcut
-                ? `已更新全局快捷键：${cfg.toggle_shortcut}`
-                : '已禁用全局快捷键',
-            );
+            showNotice('已保存启动器设置');
           }}
           onClose={() => setShowSettings(false)}
         />

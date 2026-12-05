@@ -1,4 +1,4 @@
-export type AgentKind = 'desktop' | 'cli' | 'service' | 'custom';
+export type AgentKind = 'desktop' | 'cli' | 'service' | 'router' | 'custom';
 
 export type LaunchMode = 'executable' | 'appx' | 'cli_terminal' | 'command';
 
@@ -24,6 +24,7 @@ export interface AgentStatus {
   pids: number[];
   instance_count: number;
   memory_mb: number;
+  window_state: 'visible' | 'hidden' | 'none';
 }
 
 export interface ScanCandidate {
@@ -42,8 +43,11 @@ export interface ScanCandidate {
 }
 
 export interface LauncherConfig {
+  auto_check_update: boolean;
+  skipped_version: string | null;
   agents: AgentEntry[];
   scan_dirs: string[];
   recent_dirs: string[];
   toggle_shortcut: string | null;
+  hide_shortcut: string | null;
 }

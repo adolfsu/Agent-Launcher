@@ -1,21 +1,23 @@
 import { invoke } from '@tauri-apps/api/core';
 import { Keyboard, RotateCcw, Settings, Trash2, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import { LauncherUpdates } from './LauncherUpdates';
+import type { useLauncherUpdates } from '../hooks/useLauncherUpdates';
 
 interface SettingsModalProps {
   currentShortcut: string | null;
-  onSaveShortcut: (shortcut: string | null) => Promise<void>;
+  currentHideShortcut: string | null;
+  currentAutoCheck: boolean;
+  updates: ReturnType<typeof useLauncherUpdates>;
+  onSaveSettings: (shortcut: string | null, hideShortcut: string | null, autostart: boolean, autoCheck: boolean) => Promise<void>;
   onClose: () => void;
 }
 
-const DEFAULT_SHORTCUT = 'Alt+Shift+A';
-
-const PRESET_SHORTCUTS = [
-  'Alt+Shift+A',
-  'Ctrl+Alt+A',
-  'Ctrl+Shift+Space',
-  'Alt+Space',
-];
+const shortcutFields = {
+  panel: { label: '唤起 / 隐藏启动器面板', presets: ['Alt+Shift+A', 'Ctrl+Alt+A', 'Ctrl+Shift+Space', 'Alt+Space'] },
+  hide: { label: '隐藏全部软件窗口', presets: ['Ctrl+Alt+H', 'Alt+Shift+H'] },
+};
+type ShortcutAction = keyof typeof shortcutFields;
 
 const CODE_TO_KEY: Record<string, string> = {
   Space: 'Space',
@@ -89,32 +91,56 @@ function mapKeyEventToShortcut(e: KeyboardEvent): { shortcut?: string; error?: s
 
 export function SettingsModal({
   currentShortcut,
-  onSaveShortcut,
+  currentHideShortcut,
+  currentAutoCheck, updates,
+  onSaveSettings,
   onClose,
 }: SettingsModalProps) {
-  const [draftShortcut, setDraftShortcut] = useState<string | null>(currentShortcut);
-  const [recording, setRecording] = useState(false);
+  const [drafts, setDrafts] = useState({ panel: currentShortcut, hide: currentHideShortcut });
+  const [recording, setRecording] = useState<ShortcutAction | null>(null);
+  const [registrationWarning, setRegistrationWarning] = useState<string | null>(null);
   const [recordError, setRecordError] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [autoCheck, setAutoCheck] = useState(currentAutoCheck);
   const [configPath, setConfigPath] = useState('');
+  const [autostart, setAutostart] = useState<boolean | null>(null);
+  const [autostartError, setAutostartError] = useState<string | null>(null);
+
+  const loadAutostart = async () => {
+    try {
+      setAutostart(await invoke<boolean>('get_autostart_enabled'));
+      setAutostartError(null);
+    } catch (e) {
+      setAutostartError(String(e));
+    }
+  };
 
   useEffect(() => {
+    void invoke<string | null>('shortcut_warning').then(setRegistrationWarning).catch(() => {});
+    void invoke<boolean>('get_autostart_enabled')
+      .then(setAutostart)
+      .catch((e) => setAutostartError(String(e)));
     void invoke<string>('get_config_file_path')
       .then(setConfigPath)
       .catch(() => {});
   }, []);
 
+  const isRecording = recording !== null;
+  useEffect(() => {
+    if (!isRecording) return;
+    void invoke('set_shortcut_suspended', { suspended: true }).catch((e) => setSaveError(String(e)));
+    return () => { void invoke('set_shortcut_suspended', { suspended: false }).catch((e) => setRegistrationWarning(String(e))); };
+  }, [isRecording]);
+
   useEffect(() => {
     if (!recording) return;
-    void invoke('set_shortcut_suspended', { suspended: true }).catch(() => {});
-
     const handleKeyDown = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
 
       if (e.code === 'Escape' && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
-        setRecording(false);
+        setRecording(null);
         setRecordError(null);
         return;
       }
@@ -125,32 +151,41 @@ export function SettingsModal({
         return;
       }
       if (result.shortcut) {
-        setDraftShortcut(result.shortcut);
+        const shortcut = result.shortcut;
+        setDrafts((prev) => ({ ...prev, [recording]: shortcut }));
         setRecordError(null);
         setSaveError(null);
-        setRecording(false);
+        setRecording(null);
       }
     };
 
     window.addEventListener('keydown', handleKeyDown, true);
     return () => {
       window.removeEventListener('keydown', handleKeyDown, true);
-      void invoke('set_shortcut_suspended', { suspended: false }).catch(() => {});
     };
   }, [recording]);
 
+  const changeShortcut = (action: ShortcutAction, value: string | null) => {
+    setDrafts((prev) => ({ ...prev, [action]: value }));
+    setRecordError(null);
+    setSaveError(null);
+    setRecording(null);
+  };
+
   const handleClose = () => {
+    if (saving) return;
     if (recording) {
-      setRecording(false);
+      setRecording(null);
     }
     onClose();
   };
 
   const handleSave = async () => {
+    if (autostart === null || saving || recording) return;
     setSaving(true);
     setSaveError(null);
     try {
-      await onSaveShortcut(draftShortcut);
+      await onSaveSettings(drafts.panel, drafts.hide, autostart, autoCheck);
       onClose();
     } catch (e) {
       setSaveError(String(e));
@@ -161,7 +196,7 @@ export function SettingsModal({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-      <div className="w-full max-w-lg rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl">
+      <div className="max-h-[calc(100dvh-2rem)] w-full max-w-lg overflow-y-auto rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <Settings className="h-5 w-5 text-indigo-400" />
@@ -169,6 +204,8 @@ export function SettingsModal({
           </div>
           <button
             onClick={handleClose}
+            disabled={saving}
+            aria-label="关闭设置"
             className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
           >
             <X className="h-5 w-5" />
@@ -176,114 +213,94 @@ export function SettingsModal({
         </div>
 
         <div className="mt-5 space-y-4">
-          {/* Global Shortcut */}
+          <LauncherUpdates state={updates} autoCheck={autoCheck} setAutoCheck={setAutoCheck} />
           <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4">
-            <div className="flex items-start justify-between gap-3">
+            <div className="flex items-start justify-between gap-4">
               <div>
-                <h3 className="text-sm font-medium text-slate-100">全局唤起 / 隐藏到托盘快捷键</h3>
-                <p className="mt-1 text-xs text-slate-400">
-                  在任何界面按下快捷键即可唤出窗口；窗口处于焦点时再按一次会隐藏到右下角托盘
+                <h3 id="autostart-label" className="text-sm font-medium text-slate-100">
+                  开机自动后台静默启动
+                </h3>
+                <p id="autostart-description" className="mt-1 text-xs leading-relaxed text-slate-400">
+                  登录 Windows 后自动启动并常驻系统托盘，不弹出主窗口。可通过托盘图标或全局快捷键打开。
                 </p>
               </div>
-            </div>
-
-            <div className="mt-3 flex items-center gap-2">
               <button
                 type="button"
+                role="switch"
+                aria-checked={autostart === true}
+                aria-labelledby="autostart-label"
+                aria-describedby="autostart-description"
+                disabled={autostart === null || saving || isRecording}
                 onClick={() => {
-                  setRecordError(null);
+                  setAutostart((enabled) => !enabled);
                   setSaveError(null);
-                  setRecording((r) => !r);
                 }}
-                className={`flex flex-1 items-center justify-between rounded-xl border px-3.5 py-2.5 text-left transition ${
-                  recording
-                    ? 'border-indigo-500 bg-indigo-500/15 text-indigo-200 ring-2 ring-indigo-500/30'
-                    : 'border-slate-700 bg-slate-900 text-slate-100 hover:border-slate-600'
+                className={`relative inline-flex h-6 w-11 shrink-0 rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-400 disabled:opacity-50 ${
+                  autostart ? 'bg-indigo-600' : 'bg-slate-700'
                 }`}
               >
-                <span className="flex items-center gap-2 text-xs">
-                  <Keyboard className="h-4 w-4 text-indigo-400" />
-                  {recording ? (
-                    <span className="animate-pulse font-medium">
-                      请按下新的组合键（按 Esc 取消）...
-                    </span>
-                  ) : draftShortcut ? (
-                    <span className="font-mono text-sm font-semibold tracking-wide text-slate-100">
-                      {draftShortcut}
-                    </span>
-                  ) : (
-                    <span className="text-slate-500">已禁用（点击录制新快捷键）</span>
-                  )}
-                </span>
-                <span className="rounded-md bg-slate-800 px-2 py-0.5 text-[11px] text-slate-300">
-                  {recording ? '等待按键' : '点击修改'}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                title="恢复默认 (Alt+Shift+A)"
-                onClick={() => {
-                  setRecording(false);
-                  setRecordError(null);
-                  setSaveError(null);
-                  setDraftShortcut(DEFAULT_SHORTCUT);
-                }}
-                className="rounded-xl border border-slate-700 bg-slate-900 p-2.5 text-slate-300 hover:bg-slate-800"
-              >
-                <RotateCcw className="h-4 w-4" />
-              </button>
-
-              <button
-                type="button"
-                title="禁用快捷键"
-                onClick={() => {
-                  setRecording(false);
-                  setRecordError(null);
-                  setSaveError(null);
-                  setDraftShortcut(null);
-                }}
-                className="rounded-xl border border-slate-700 bg-slate-900 p-2.5 text-slate-400 hover:bg-rose-500/15 hover:text-rose-300"
-              >
-                <Trash2 className="h-4 w-4" />
+                <span className={`mt-0.5 h-5 w-5 rounded-full bg-white shadow transition-transform ${autostart ? 'translate-x-5' : 'translate-x-0.5'}`} />
               </button>
             </div>
-
-            {/* Presets */}
-            <div className="mt-3 flex flex-wrap items-center gap-1.5">
-              <span className="text-[11px] text-slate-500">常用推荐：</span>
-              {PRESET_SHORTCUTS.map((preset) => (
-                <button
-                  key={preset}
-                  type="button"
-                  onClick={() => {
-                    setRecording(false);
-                    setRecordError(null);
-                    setSaveError(null);
-                    setDraftShortcut(preset);
-                  }}
-                  className={`rounded-lg border px-2 py-0.5 font-mono text-[11px] transition ${
-                    draftShortcut === preset
-                      ? 'border-indigo-500/50 bg-indigo-500/20 text-indigo-200'
-                      : 'border-slate-800 bg-slate-900 text-slate-400 hover:border-slate-700 hover:text-slate-200'
-                  }`}
-                >
-                  {preset}
+            <p className="mt-2 text-[11px] text-slate-500" aria-live="polite">
+              {autostartError ? '读取失败，请重试。' : autostart === null ? '正在读取开机启动状态…' : '点击“保存设置”后生效；手动打开程序仍显示主窗口。'}
+            </p>
+            {autostartError && (
+              <div role="alert" className="mt-2 text-xs text-rose-300">
+                {autostartError}
+                <button type="button" onClick={() => void loadAutostart()} className="ml-2 underline">
+                  重试
                 </button>
-              ))}
-            </div>
-
-            {recordError && (
-              <p className="mt-2.5 rounded-lg bg-amber-500/10 px-3 py-1.5 text-xs text-amber-300">
-                {recordError}
-              </p>
-            )}
-            {saveError && (
-              <p className="mt-2.5 rounded-lg bg-rose-500/15 px-3 py-1.5 text-xs text-rose-300">
-                {saveError}
-              </p>
+              </div>
             )}
           </div>
+
+          {(['panel', 'hide'] as const).map((action) => {
+            const field = shortcutFields[action];
+            const shortcut = drafts[action];
+            const active = recording === action;
+            return (
+              <fieldset key={action} disabled={saving} className="rounded-xl border border-slate-800 bg-slate-950/60 p-4">
+                <h3 className="text-sm font-medium text-slate-100">{field.label}</h3>
+                <div className="mt-3 flex gap-2">
+                  <button type="button" aria-label={`录制${field.label}`} aria-pressed={active}
+                    onClick={() => {
+                      setRecordError(null);
+                      setSaveError(null);
+                      setRecording(active ? null : action);
+                    }}
+                    className={`inline-flex flex-1 items-center gap-2 rounded-xl border px-3.5 py-2.5 text-xs ${active
+                      ? 'border-indigo-500 bg-indigo-500/15 text-indigo-200'
+                      : 'border-slate-700 bg-slate-900 text-slate-100 hover:border-slate-600'}`}>
+                    <Keyboard className="h-4 w-4 text-indigo-400" />
+                    <span className="font-mono">{active ? '请按组合键（Esc 取消）' : shortcut || '已禁用'}</span>
+                  </button>
+                  <button type="button" title={`恢复默认 (${field.presets[0]})`} aria-label={`恢复默认${field.label}`}
+                    onClick={() => changeShortcut(action, field.presets[0])}
+                    className="rounded-xl border border-slate-700 bg-slate-900 p-2.5 text-slate-300 hover:bg-slate-800">
+                    <RotateCcw className="h-4 w-4" />
+                  </button>
+                  <button type="button" title="禁用快捷键" aria-label={`禁用${field.label}`}
+                    onClick={() => changeShortcut(action, null)}
+                    className="rounded-xl border border-slate-700 bg-slate-900 p-2.5 text-slate-400 hover:text-rose-300">
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                </div>
+                <div className="mt-3 flex flex-wrap gap-1.5">
+                  {field.presets.map((preset) => (
+                    <button key={preset} type="button" onClick={() => changeShortcut(action, preset)}
+                      className={`rounded-lg border px-2 py-0.5 font-mono text-[11px] ${shortcut === preset
+                        ? 'border-indigo-500/50 bg-indigo-500/20 text-indigo-200'
+                        : 'border-slate-800 bg-slate-900 text-slate-400 hover:border-slate-700'}`}>
+                      {preset}
+                    </button>
+                  ))}
+                </div>
+                {active && recordError && <p role="alert" className="mt-2 text-xs text-amber-300">{recordError}</p>}
+              </fieldset>
+            );
+          })}
+          {registrationWarning && <p role="alert" className="text-xs text-amber-300">{registrationWarning}</p>}
 
           {/* Config Path Info */}
           {configPath && (
@@ -296,17 +313,24 @@ export function SettingsModal({
           )}
         </div>
 
+        {saveError && (
+          <p role="alert" className="mt-3 rounded-lg bg-rose-500/15 px-3 py-1.5 text-xs text-rose-300">
+            {saveError}
+          </p>
+        )}
+
         <div className="mt-5 flex justify-end gap-2 border-t border-slate-800 pt-4">
           <button
             type="button"
             onClick={handleClose}
+            disabled={saving}
             className="rounded-xl border border-slate-700 px-4 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800"
           >
             取消
           </button>
           <button
             type="button"
-            disabled={saving || recording}
+            disabled={saving || isRecording || autostart === null}
             onClick={handleSave}
             className="rounded-xl bg-indigo-600 px-5 py-2 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
           >

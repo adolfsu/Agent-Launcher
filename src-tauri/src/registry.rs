@@ -17,6 +17,32 @@ pub struct AgentSignature {
 pub fn builtin_signatures() -> Vec<AgentSignature> {
     vec![
         AgentSignature {
+            id: "cc-switch",
+            name: "CC Switch",
+            kind: AgentKind::Router,
+            launch_mode: LaunchMode::Executable,
+            exe_names: &["cc-switch.exe", "ccswitch.exe", "cc switch.exe"],
+            cli_cmds: &[],
+            appx_prefix: None,
+            path_hint: None,
+            process_names: &["cc-switch.exe", "ccswitch.exe", "cc switch.exe"],
+            description: "AI 工具供应商切换与本地代理",
+            tags: &["Router"],
+        },
+        AgentSignature {
+            id: "magpie",
+            name: "Magpie",
+            kind: AgentKind::Router,
+            launch_mode: LaunchMode::Executable,
+            exe_names: &["magpie.exe", "magpie-windows-amd64.exe", "magpie-windows-arm64.exe"],
+            cli_cmds: &[],
+            appx_prefix: None,
+            path_hint: None,
+            process_names: &["magpie.exe", "magpie-windows-amd64.exe", "magpie-windows-arm64.exe"],
+            description: "多供应商 AI 请求中转与路由",
+            tags: &["Router"],
+        },
+        AgentSignature {
             id: "antigravity-desktop",
             name: "Antigravity",
             kind: AgentKind::Desktop,
