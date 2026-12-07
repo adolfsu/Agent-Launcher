@@ -39,17 +39,16 @@ unsafe extern "system" fn collect(handle: HWND, data: LPARAM) -> i32 {
     let style = GetWindowLongW(handle, GWL_STYLE) as u32;
     let extended = GetWindowLongW(handle, GWL_EXSTYLE) as u32;
     let visible = IsWindowVisible(handle) != 0;
-    if style & WS_CHILD != 0 || extended & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) != 0 {
-        return 1;
-    }
     let titled = GetWindowTextLengthW(handle) > 0;
     let framed = style & WS_CAPTION != 0 || extended & WS_EX_APPWINDOW != 0;
     // An unmarked, naturally hidden tray window must look like an actual main window.
-    let regular = if visible {
-        titled || framed
-    } else {
-        titled && framed && GetWindow(handle, GW_OWNER).is_null()
-    };
+    let regular = style & WS_CHILD == 0
+        && extended & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) == 0
+        && if visible {
+            titled || framed
+        } else {
+            titled && framed && GetWindow(handle, GW_OWNER).is_null()
+        };
     let mut class = [0u16; 64];
     let len = GetClassNameW(handle, class.as_mut_ptr(), class.len() as i32);
     let class = String::from_utf16_lossy(&class[..len as usize]);
@@ -106,6 +105,13 @@ struct ManagedWindow {
     marked: bool,
 }
 
+fn hidden_property(id: &str) -> Vec<u16> {
+    format!("com.local.agent-launcher.hidden/{id}")
+        .encode_utf16()
+        .chain([0])
+        .collect()
+}
+
 fn managed_windows(
     agents: &[AgentEntry],
     statuses: &[AgentStatus],
@@ -115,11 +121,7 @@ fn managed_windows(
         .map(|agent| {
             let terminal =
                 (agent.launch_mode == LaunchMode::CliTerminal).then(|| terminal_marker(&agent.id));
-            let property: Vec<u16> = format!("com.local.agent-launcher.hidden/{}", agent.id)
-                .encode_utf16()
-                .chain([0])
-                .collect();
-            (terminal, property)
+            (terminal, hidden_property(&agent.id))
         })
         .collect();
     let mut result = Vec::new();
@@ -164,12 +166,7 @@ fn change_visibility(target: &ManagedWindow, show: bool) -> bool {
             return false;
         }
         if show {
-            let cmd = if IsIconic(window.handle) != 0 {
-                SW_RESTORE
-            } else {
-                SW_SHOWNA
-            };
-            return ShowWindowAsync(window.handle, cmd) != 0;
+            return request_show(window);
         }
         if SetPropW(window.handle, target.property.as_ptr(), 1usize as _) == 0 {
             return false;
@@ -182,11 +179,66 @@ fn change_visibility(target: &ManagedWindow, show: bool) -> bool {
     }
 }
 
+fn request_show(window: &AppWindow) -> bool {
+    let cmd = if unsafe { IsIconic(window.handle) } != 0 {
+        SW_RESTORE
+    } else {
+        SW_SHOWNA
+    };
+    unsafe { ShowWindowAsync(window.handle, cmd) != 0 }
+}
+
 fn settled(window: &AppWindow, show: bool) -> bool {
     owner_pid(window.handle) == window.pid
         && unsafe {
             (IsWindowVisible(window.handle) != 0) == show && (!show || IsIconic(window.handle) == 0)
         }
+}
+
+pub fn restore_hidden_windows(agent: &AgentEntry) -> Result<usize, String> {
+    let _guard = WINDOW_ACTION.lock().unwrap();
+    let property = hidden_property(&agent.id);
+    restore_marked(&property, enumerate()?)
+}
+
+fn restore_marked(property: &[u16], windows: Vec<AppWindow>) -> Result<usize, String> {
+    let marked = |w: &AppWindow| {
+        owner_pid(w.handle) == w.pid && unsafe { !GetPropW(w.handle, property.as_ptr()).is_null() }
+    };
+    let targets: Vec<_> = windows.into_iter().filter(&marked).collect();
+    if targets.is_empty() {
+        return Ok(0);
+    }
+    for w in &targets {
+        if marked(w) {
+            request_show(w);
+        }
+    }
+    for _ in 0..25 {
+        if targets.iter().all(|w| !marked(w) || settled(w, true)) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let mut restored = 0;
+    let mut failed = false;
+    for w in &targets {
+        if !marked(w) {
+            continue;
+        } // The foreign window may have closed.
+        if settled(w, true) {
+            unsafe {
+                RemovePropW(w.handle, property.as_ptr());
+            }
+            restored += 1;
+        }
+        failed |= marked(w);
+    }
+    if failed {
+        Err("该条目仍有隐藏窗口未能恢复显示，已取消移除以避免窗口滞留后台".into())
+    } else {
+        Ok(restored)
+    }
 }
 
 fn apply(agents: &[AgentEntry], show: bool, bulk: bool) -> Result<usize, String> {
@@ -259,4 +311,111 @@ pub fn hide_all(agents: &[AgentEntry]) -> Result<usize, String> {
 
 pub fn set_agent_window(agent: &AgentEntry, show: bool) -> Result<usize, String> {
     apply(std::slice::from_ref(agent), show, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{ptr, sync::mpsc};
+
+    // A zero-sized offscreen window exercises User32 without showing test UI.
+    struct Fixture(HWND);
+    impl Fixture {
+        fn new() -> Self {
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    windows_sys::w!("STATIC"),
+                    ptr::null(),
+                    WS_POPUP,
+                    -32000,
+                    -32000,
+                    0,
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null(),
+                )
+            };
+            assert!(!hwnd.is_null());
+            Self(hwnd)
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            unsafe {
+                DestroyWindow(self.0);
+            }
+        }
+    }
+    fn window(hwnd: HWND) -> AppWindow {
+        AppWindow {
+            handle: hwnd,
+            pid: owner_pid(hwnd),
+            visible: false,
+            regular: false,
+            classic_console: false,
+            terminal_title: None,
+        }
+    }
+
+    #[test]
+    fn restore_shows_only_marked_windows_and_clears_their_property() {
+        let (send, recv) = mpsc::channel();
+        let (release, wait) = mpsc::channel::<()>();
+        let worker = thread::spawn(move || {
+            let (marked, other) = (Fixture::new(), Fixture::new());
+            send.send((marked.0 as usize, other.0 as usize)).unwrap();
+            let mut message = MSG::default();
+            while let Err(mpsc::RecvTimeoutError::Timeout) =
+                wait.recv_timeout(Duration::from_millis(2))
+            {
+                unsafe {
+                    while PeekMessageW(&mut message, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        DispatchMessageW(&message);
+                    }
+                }
+            }
+        });
+        let (marked, other) = recv.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (marked, other) = (marked as HWND, other as HWND);
+        let property = hidden_property("test-restore");
+        let other_property = hidden_property("test-other");
+        for (w, key) in [(marked, &property), (other, &other_property)] {
+            assert_ne!(unsafe { SetPropW(w, key.as_ptr(), 1usize as _) }, 0);
+        }
+        assert_eq!(
+            restore_marked(&property, vec![window(marked), window(other)]).unwrap(),
+            1
+        );
+        unsafe {
+            assert_ne!(IsWindowVisible(marked), 0);
+            assert_eq!(IsWindowVisible(other), 0);
+            assert!(GetPropW(marked, property.as_ptr()).is_null());
+            assert!(!RemovePropW(other, other_property.as_ptr()).is_null());
+        }
+        assert_eq!(restore_marked(&property, vec![window(marked)]).unwrap(), 0);
+        drop(release);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn unresponsive_hidden_window_keeps_marker_and_rejects_removal() {
+        let property = hidden_property("test-no-pump");
+        let (send, recv) = mpsc::channel();
+        let (release, wait) = mpsc::channel::<()>();
+        let worker = thread::spawn(move || {
+            let w = Fixture::new();
+            send.send(w.0 as usize).unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(5)); // deliberately no message pump
+        });
+        let hwnd = recv.recv_timeout(Duration::from_secs(5)).unwrap() as HWND;
+        assert_ne!(unsafe { SetPropW(hwnd, property.as_ptr(), 1usize as _) }, 0);
+        let result = restore_marked(&property, vec![window(hwnd)]);
+        assert!(result.unwrap_err().contains("已取消移除"));
+        assert!(!unsafe { RemovePropW(hwnd, property.as_ptr()) }.is_null());
+        drop(release);
+        worker.join().unwrap();
+    }
 }

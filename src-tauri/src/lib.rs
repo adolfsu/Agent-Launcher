@@ -23,6 +23,48 @@ const SILENT_START_ARG: &str = "--silent";
 
 struct AppState {
     config: Mutex<LauncherConfig>,
+    config_warning: Option<String>,
+    backup_failed: bool,
+    // Cover both selecting the entries and changing their windows (including deletion).
+    window_actions: Mutex<()>,
+}
+
+impl AppState {
+    fn save(&self, next: &LauncherConfig) -> Result<(), String> {
+        if self.backup_failed {
+            return Err(self
+                .config_warning
+                .clone()
+                .unwrap_or_else(|| "原配置未备份，无法保存".into()));
+        }
+        storage::save_config(next)
+    }
+
+    fn change(&self, edit: impl FnOnce(&mut LauncherConfig)) -> Result<LauncherConfig, String> {
+        let mut cfg = self.config.lock().unwrap();
+        let mut next = cfg.clone();
+        edit(&mut next);
+        self.save(&next)?;
+        *cfg = next.clone();
+        Ok(next)
+    }
+
+    fn agent(&self, id: &str) -> Result<AgentEntry, String> {
+        self.config
+            .lock()
+            .unwrap()
+            .agents
+            .iter()
+            .find(|a| a.id == id)
+            .cloned()
+            .ok_or_else(|| "未找到该软件".to_string())
+    }
+
+    fn hide_all(&self) -> Result<usize, String> {
+        let _action = self.window_actions.lock().unwrap();
+        let agents = self.config.lock().unwrap().agents.clone();
+        windows::hide_all(&agents)
+    }
 }
 
 fn show_main_window(app: &AppHandle) {
@@ -58,14 +100,7 @@ fn register_shortcut(app: &AppHandle, value: &str, hide_all: bool) -> Result<(),
             if hide_all {
                 let app = app.clone();
                 tauri::async_runtime::spawn_blocking(move || {
-                    let agents = app
-                        .state::<AppState>()
-                        .config
-                        .lock()
-                        .unwrap()
-                        .agents
-                        .clone();
-                    if let Err(err) = windows::hide_all(&agents) {
+                    if let Err(err) = app.state::<AppState>().hide_all() {
                         let _ = app.emit("window-action-error", err);
                     }
                 });
@@ -102,6 +137,11 @@ fn get_config(state: State<AppState>) -> LauncherConfig {
 }
 
 #[tauri::command]
+fn get_config_warning(state: State<AppState>) -> Option<String> {
+    state.config_warning.clone()
+}
+
+#[tauri::command]
 async fn get_agent_icons(
     state: State<'_, AppState>,
     cache: State<'_, icons::IconCache>,
@@ -122,37 +162,29 @@ fn get_statuses(state: State<AppState>) -> Vec<AgentStatus> {
 }
 
 #[tauri::command]
-async fn set_agent_window(
-    state: State<'_, AppState>,
-    id: String,
-    show: bool,
-) -> Result<usize, String> {
-    let agent = state
-        .config
-        .lock()
-        .unwrap()
-        .agents
-        .iter()
-        .find(|a| a.id == id)
-        .cloned()
-        .ok_or_else(|| "未找到该软件".to_string())?;
-    tauri::async_runtime::spawn_blocking(move || windows::set_agent_window(&agent, show))
+async fn set_agent_window(app: AppHandle, id: String, show: bool) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let _action = state.window_actions.lock().unwrap();
+        windows::set_agent_window(&state.agent(&id)?, show)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn hide_all_windows(app: AppHandle) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().hide_all())
         .await
         .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-async fn hide_all_windows(state: State<'_, AppState>) -> Result<usize, String> {
-    let agents = state.config.lock().unwrap().agents.clone();
-    tauri::async_runtime::spawn_blocking(move || windows::hide_all(&agents))
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-fn scan_system(state: State<AppState>) -> Vec<ScanCandidate> {
+async fn scan_system(state: State<'_, AppState>) -> Result<Vec<ScanCandidate>, String> {
     let cfg = state.config.lock().unwrap().clone();
-    scanner::scan_agents(&cfg.scan_dirs, &cfg.agents)
+    tauri::async_runtime::spawn_blocking(move || scanner::scan_agents(&cfg.scan_dirs, &cfg.agents))
+        .await
+        .map_err(|e| format!("扫描系统失败: {e}"))
 }
 
 #[tauri::command]
@@ -160,66 +192,74 @@ fn import_candidates(
     state: State<AppState>,
     candidates: Vec<ScanCandidate>,
 ) -> Result<LauncherConfig, String> {
-    let mut cfg = state.config.lock().unwrap();
-    for cand in candidates {
-        let exists = cfg.agents.iter().any(|a| {
-            a.executable_path
-                .eq_ignore_ascii_case(&cand.executable_path)
-                || (a.signature_id.is_some() && a.signature_id == cand.signature_id)
-        });
-        if !exists {
-            cfg.agents.push(AgentEntry {
-                id: Uuid::new_v4().to_string(),
-                name: cand.name,
-                signature_id: cand.signature_id,
-                kind: cand.kind,
-                launch_mode: cand.launch_mode,
-                executable_path: cand.executable_path,
-                args: cand.args,
-                working_dir: cand.working_dir,
-                process_names: cand.process_names,
-                description: cand.description,
-                tags: cand.tags,
-                pinned: false,
-                is_auto_detected: true,
+    state.change(|cfg| {
+        for cand in candidates {
+            let exists = cfg.agents.iter().any(|a| {
+                a.executable_path
+                    .eq_ignore_ascii_case(&cand.executable_path)
+                    || (a.signature_id.is_some() && a.signature_id == cand.signature_id)
             });
+            if !exists {
+                cfg.agents.push(AgentEntry {
+                    id: Uuid::new_v4().to_string(),
+                    name: cand.name,
+                    signature_id: cand.signature_id,
+                    kind: cand.kind,
+                    launch_mode: cand.launch_mode,
+                    executable_path: cand.executable_path,
+                    args: cand.args,
+                    working_dir: cand.working_dir,
+                    process_names: cand.process_names,
+                    description: cand.description,
+                    tags: cand.tags,
+                    pinned: false,
+                    is_auto_detected: true,
+                });
+            }
         }
-    }
-    storage::save_config(&cfg)?;
-    Ok(cfg.clone())
+    })
 }
 
 #[tauri::command]
 fn upsert_agent(state: State<AppState>, mut agent: AgentEntry) -> Result<LauncherConfig, String> {
-    let mut cfg = state.config.lock().unwrap();
-    if agent.id.trim().is_empty() {
-        agent.id = Uuid::new_v4().to_string();
-    }
-    if let Some(existing) = cfg.agents.iter_mut().find(|a| a.id == agent.id) {
-        *existing = agent;
-    } else {
-        cfg.agents.push(agent);
-    }
-    storage::save_config(&cfg)?;
-    Ok(cfg.clone())
+    state.change(|cfg| {
+        if agent.id.trim().is_empty() {
+            agent.id = Uuid::new_v4().to_string();
+        }
+        if let Some(existing) = cfg.agents.iter_mut().find(|a| a.id == agent.id) {
+            *existing = agent;
+        } else {
+            cfg.agents.push(agent);
+        }
+    })
 }
 
 #[tauri::command]
-fn delete_agent(state: State<AppState>, id: String) -> Result<LauncherConfig, String> {
-    let mut cfg = state.config.lock().unwrap();
-    cfg.agents.retain(|a| a.id != id);
-    storage::save_config(&cfg)?;
-    Ok(cfg.clone())
+async fn delete_agent(app: AppHandle, id: String) -> Result<LauncherConfig, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let _action = state.window_actions.lock().unwrap();
+        let agent = {
+            let cfg = state.config.lock().unwrap();
+            let Some(agent) = cfg.agents.iter().find(|a| a.id == id) else {
+                return Ok(cfg.clone());
+            };
+            agent.clone()
+        };
+        windows::restore_hidden_windows(&agent)?;
+        state.change(|cfg| cfg.agents.retain(|a| a.id != id))
+    })
+    .await
+    .map_err(|e| format!("恢复窗口并移除条目失败: {e}"))?
 }
 
 #[tauri::command]
 fn toggle_pin(state: State<AppState>, id: String) -> Result<LauncherConfig, String> {
-    let mut cfg = state.config.lock().unwrap();
-    if let Some(agent) = cfg.agents.iter_mut().find(|a| a.id == id) {
-        agent.pinned = !agent.pinned;
-    }
-    storage::save_config(&cfg)?;
-    Ok(cfg.clone())
+    state.change(|cfg| {
+        if let Some(agent) = cfg.agents.iter_mut().find(|a| a.id == id) {
+            agent.pinned = !agent.pinned;
+        }
+    })
 }
 
 #[tauri::command]
@@ -227,27 +267,358 @@ fn update_scan_dirs(
     state: State<AppState>,
     scan_dirs: Vec<String>,
 ) -> Result<LauncherConfig, String> {
-    let mut cfg = state.config.lock().unwrap();
-    cfg.scan_dirs = scan_dirs;
-    storage::save_config(&cfg)?;
-    Ok(cfg.clone())
+    state.change(|cfg| cfg.scan_dirs = scan_dirs)
 }
 
 #[tauri::command]
 fn get_autostart_enabled(app: AppHandle) -> Result<bool, String> {
-    app.autolaunch()
-        .is_enabled()
-        .map_err(|e| format!("读取开机启动状态失败: {}", e))
+    Ok(autostart::Registration::read(&app)?.current())
 }
 
-fn apply_autostart(app: &AppHandle, enabled: bool) -> Result<(), String> {
-    let manager = app.autolaunch();
-    let result = if enabled {
-        manager.enable()
-    } else {
-        manager.disable()
+mod autostart {
+    use super::{process, AppHandle, ManagerExt, SILENT_START_ARG};
+    use std::{io, path::Path, ptr};
+    use windows_sys::Win32::Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
     };
-    result.map_err(|e| format!("更新开机启动设置失败: {}", e))
+
+    // The existing windows-sys feature set doesn't expose Win32_System_Registry.
+    // These Advapi32 APIs return Win32 error codes directly (not GetLastError).
+    type Hkey = *mut std::ffi::c_void;
+    const HKEY_CURRENT_USER: Hkey = -2147483647isize as Hkey;
+    const HKEY_LOCAL_MACHINE: Hkey = -2147483646isize as Hkey;
+    const KEY_QUERY_VALUE: u32 = 1;
+    const REG_SZ: u32 = 1;
+    const REG_BINARY: u32 = 3;
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            root: Hkey,
+            path: *const u16,
+            options: u32,
+            access: u32,
+            key: *mut Hkey,
+        ) -> u32;
+        fn RegQueryValueExW(
+            key: Hkey,
+            name: *const u16,
+            reserved: *const u32,
+            kind: *mut u32,
+            data: *mut u8,
+            size: *mut u32,
+        ) -> u32;
+        fn RegCloseKey(key: Hkey) -> u32;
+        fn RegSetKeyValueW(
+            root: Hkey,
+            path: *const u16,
+            name: *const u16,
+            kind: u32,
+            data: *const std::ffi::c_void,
+            size: u32,
+        ) -> u32;
+        fn RegDeleteKeyValueW(root: Hkey, path: *const u16, name: *const u16) -> u32;
+        #[cfg(test)]
+        fn RegDeleteKeyW(root: Hkey, path: *const u16) -> u32;
+    }
+
+    const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const APPROVAL: &str =
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+
+    fn wide(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain([0]).collect()
+    }
+    fn missing(code: u32) -> bool {
+        matches!(code, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)
+    }
+    fn check(code: u32) -> io::Result<()> {
+        if code == ERROR_SUCCESS {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(code as i32))
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Value {
+        kind: u32,
+        bytes: Vec<u8>,
+    }
+
+    impl Value {
+        fn string(s: &str) -> Self {
+            Self {
+                kind: REG_SZ,
+                bytes: wide(s).into_iter().flat_map(u16::to_le_bytes).collect(),
+            }
+        }
+        fn command(&self) -> Option<String> {
+            if self.kind != REG_SZ || self.bytes.len() % 2 != 0 {
+                return None;
+            }
+            let mut text: Vec<_> = self
+                .bytes
+                .chunks_exact(2)
+                .map(|p| u16::from_le_bytes([p[0], p[1]]))
+                .collect();
+            while text.last() == Some(&0) {
+                text.pop();
+            }
+            String::from_utf16(&text).ok()
+        }
+    }
+
+    // Opened handles are always closed; the predefined hive handles are borrowed.
+    struct Key(Hkey);
+    impl Drop for Key {
+        fn drop(&mut self) {
+            unsafe {
+                RegCloseKey(self.0);
+            }
+        }
+    }
+
+    fn read_value(hive: Hkey, subkey: &str, name: &str) -> io::Result<Option<Value>> {
+        let mut key = ptr::null_mut();
+        let code =
+            unsafe { RegOpenKeyExW(hive, wide(subkey).as_ptr(), 0, KEY_QUERY_VALUE, &mut key) };
+        if missing(code) {
+            return Ok(None);
+        }
+        check(code)?;
+        let key = Key(key);
+        let name = wide(name);
+        let mut kind = 0;
+        let mut bytes = Vec::new();
+        loop {
+            let mut len = bytes.len() as u32;
+            let data = if bytes.is_empty() {
+                ptr::null_mut()
+            } else {
+                bytes.as_mut_ptr()
+            };
+            let code = unsafe {
+                RegQueryValueExW(key.0, name.as_ptr(), ptr::null(), &mut kind, data, &mut len)
+            };
+            if missing(code) {
+                return Ok(None);
+            }
+            if code != ERROR_MORE_DATA {
+                check(code)?;
+            }
+            if code == ERROR_SUCCESS && len as usize <= bytes.len() {
+                bytes.truncate(len as usize);
+                return Ok(Some(Value { kind, bytes }));
+            }
+            bytes.resize(len as usize, 0);
+        }
+    }
+
+    fn write_value(hive: Hkey, subkey: &str, name: &str, value: Option<&Value>) -> io::Result<()> {
+        let (key, name) = (wide(subkey), wide(name));
+        if let Some(v) = value {
+            check(unsafe {
+                RegSetKeyValueW(
+                    hive,
+                    key.as_ptr(),
+                    name.as_ptr(),
+                    v.kind,
+                    v.bytes.as_ptr().cast(),
+                    v.bytes.len() as u32,
+                )
+            })
+        } else {
+            let code = unsafe { RegDeleteKeyValueW(hive, key.as_ptr(), name.as_ptr()) };
+            if missing(code) {
+                Ok(())
+            } else {
+                check(code)
+            }
+        }
+    }
+
+    fn command_matches(value: &str, exe: &Path) -> bool {
+        let Ok(args) = process::parse_windows_args(value) else {
+            return false;
+        };
+        args.len() == 2
+            && args[1] == SILENT_START_ARG
+            && process::normalized_executable(&args[0])
+                == process::normalized_executable(&exe.to_string_lossy())
+    }
+
+    struct Scope {
+        hive: Hkey,
+        run: Option<Value>,
+        approval: Option<Value>,
+    }
+    pub(super) struct Registration {
+        name: String,
+        exe: std::path::PathBuf,
+        scopes: Vec<Scope>,
+        pub(super) enabled: bool,
+    }
+
+    impl Registration {
+        pub(super) fn read(app: &AppHandle) -> Result<Self, String> {
+            // tauri-plugin-autostart 2.7 uses package_info().name. Its Dynamic
+            // Windows mode may have registered an elevated copy under HKLM.
+            let name = app.package_info().name.clone();
+            let enabled = app
+                .autolaunch()
+                .is_enabled()
+                .map_err(|e| format!("读取开机启动状态失败：{e}"))?;
+            let exe = std::env::current_exe().map_err(|e| format!("读取启动器路径失败：{e}"))?;
+            if !exe.is_file() {
+                return Err("当前启动器文件不存在，无法核对开机启动路径".into());
+            }
+            let mut scopes = Vec::new();
+            for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+                let read = |key| {
+                    read_value(hive, key, &name).map_err(|e| format!("读取开机启动注册表失败：{e}"))
+                };
+                scopes.push(Scope {
+                    hive,
+                    run: read(RUN)?,
+                    approval: read(APPROVAL)?,
+                });
+            }
+            Ok(Self {
+                name,
+                exe,
+                enabled,
+                scopes,
+            })
+        }
+
+        pub(super) fn current(&self) -> bool {
+            self.enabled
+                && self.scopes.iter().any(|s| s.run.is_some())
+                && self.scopes.iter().filter_map(|s| s.run.as_ref()).all(|v| {
+                    v.command()
+                        .is_some_and(|cmd| command_matches(&cmd, &self.exe))
+                })
+        }
+
+        pub(super) fn apply_autostart(
+            &self,
+            enabled: bool,
+            save: impl FnOnce() -> Result<(), String>,
+        ) -> Result<(), String> {
+            if (enabled && self.current()) || (!enabled && !self.enabled) {
+                return save();
+            }
+            let has_run = self.scopes.iter().any(|s| s.run.is_some());
+            let expected = Value::string(&format!("\"{}\" {SILENT_START_ARG}", self.exe.display()));
+            let mut changes = Vec::new();
+            for scope in &self.scopes {
+                // New registrations belong to this user. Repair existing values in place.
+                if scope.run.is_some() || (!has_run && enabled && scope.hive == HKEY_CURRENT_USER) {
+                    let next = enabled.then_some(&expected);
+                    if scope.run.as_ref() != next {
+                        changes.push((scope.hive, RUN, scope.run.as_ref(), next));
+                    }
+                }
+            }
+            let approved = Value {
+                kind: REG_BINARY,
+                bytes: vec![2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            };
+            if enabled && !self.enabled {
+                // Only an explicit enable may clear a Task Manager disable override.
+                for scope in &self.scopes {
+                    if let Some(v) = &scope.approval {
+                        if v.bytes.len() >= 8 && v.bytes.iter().rev().take(8).any(|b| *b != 0) {
+                            changes.push((scope.hive, APPROVAL, Some(v), Some(&approved)));
+                        }
+                    }
+                }
+            }
+            apply_changes(&self.name, &changes, save)
+        }
+    }
+
+    type Edit<'a> = (Hkey, &'a str, Option<&'a Value>, Option<&'a Value>);
+    fn apply_changes(
+        name: &str,
+        edits: &[Edit<'_>],
+        save: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut done = 0;
+        let result = edits
+            .iter()
+            .try_for_each(|&(hive, key, _, after)| {
+                write_value(hive, key, name, after)
+                    .map_err(|e| format!("更新开机启动注册表失败：{e}"))?;
+                done += 1;
+                Ok(())
+            })
+            .and_then(|_| save());
+        result.map_err(|mut err| {
+            for &(hive, key, before, _) in edits[..done].iter().rev() {
+                if let Err(e) = write_value(hive, key, name, before) {
+                    err.push_str(&format!("；恢复开机启动注册表失败：{e}"));
+                }
+            }
+            err
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn checks_complete_current_exe_and_silent_argument() {
+            let exe = Path::new(r"C:\New Folder\Agent.exe");
+            assert!(command_matches(
+                r#""c:\NEW FOLDER\agent.exe" "--silent""#,
+                exe
+            ));
+            assert!(command_matches(
+                r"C:\NEW\AGENT.EXE --silent",
+                Path::new(r"c:\New\Agent.exe")
+            ));
+            for bad in [
+                r#""C:\Old Folder\Agent.exe" --silent"#,
+                r#""C:\New Folder\Agent.exe""#,
+                r#""C:\New Folder\Agent.exe" --silent-extra"#,
+                r#"C:\New Folder\Agent.exe --silent"#,
+            ] {
+                assert!(!command_matches(bad, exe), "{bad}");
+            }
+        }
+
+        #[test]
+        fn failed_settings_save_restores_original_registry_values() {
+            let key = format!(r"Software\AgentLauncher-UnitTest-{}", uuid::Uuid::new_v4());
+            struct Cleanup(Vec<u16>);
+            impl Drop for Cleanup {
+                fn drop(&mut self) {
+                    unsafe {
+                        RegDeleteKeyW(HKEY_CURRENT_USER, self.0.as_ptr());
+                    }
+                }
+            }
+            let _cleanup = Cleanup(wide(&key));
+            let name = "fixture";
+            let old = Value::string(r#""C:\Old\app.exe" --silent"#);
+            let new = Value::string(r#""C:\New\app.exe" --silent"#);
+            write_value(HKEY_CURRENT_USER, &key, name, Some(&old)).unwrap();
+            let edits = [(HKEY_CURRENT_USER, key.as_str(), Some(&old), Some(&new))];
+            let result = apply_changes(name, &edits, || {
+                assert_eq!(
+                    read_value(HKEY_CURRENT_USER, &key, name).unwrap(),
+                    Some(new.clone())
+                );
+                Err("模拟配置保存失败".into())
+            });
+            assert!(result.is_err());
+            assert_eq!(
+                read_value(HKEY_CURRENT_USER, &key, name).unwrap(),
+                Some(old)
+            );
+        }
+    }
 }
 
 #[tauri::command]
@@ -276,7 +647,7 @@ fn update_settings(
             return Err("面板和隐藏全部需要使用不同的快捷键".into());
         }
     }
-    let previous_autostart = get_autostart_enabled(app.clone())?;
+    let previous_autostart = autostart::Registration::read(&app)?;
 
     if let Err(err) = apply_shortcuts(&app, &next) {
         let _ = apply_shortcuts(&app, &cfg);
@@ -284,18 +655,8 @@ fn update_settings(
     }
 
     // Persist only after both system settings succeed, and restore them on failure.
-    let result = if previous_autostart != autostart {
-        apply_autostart(&app, autostart)
-    } else {
-        Ok(())
-    }
-    .and_then(|_| storage::save_config(&next));
+    let result = previous_autostart.apply_autostart(autostart, || state.save(&next));
     if let Err(mut err) = result {
-        if previous_autostart != autostart {
-            if let Err(restore_err) = apply_autostart(&app, previous_autostart) {
-                err.push_str(&format!("；恢复开机启动设置失败: {}", restore_err));
-            }
-        }
         if let Err(restore_err) = apply_shortcuts(&app, &cfg) {
             err.push_str(&format!("；恢复快捷键失败: {}", restore_err));
         }
@@ -310,14 +671,11 @@ fn set_skipped_version(
     state: State<AppState>,
     version: Option<String>,
 ) -> Result<LauncherConfig, String> {
-    let mut cfg = state.config.lock().unwrap();
-    let mut next = cfg.clone();
-    next.skipped_version = version
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty());
-    storage::save_config(&next)?;
-    *cfg = next;
-    Ok(cfg.clone())
+    state.change(|next| {
+        next.skipped_version = version
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    })
 }
 
 #[tauri::command]
@@ -367,28 +725,25 @@ fn start_agent(
     id: String,
     working_dir: Option<String>,
 ) -> Result<LauncherConfig, String> {
-    let mut cfg = state.config.lock().unwrap();
-    let agent = cfg
-        .agents
-        .iter()
-        .find(|a| a.id == id)
-        .cloned()
-        .ok_or_else(|| "未找到该 Agent".to_string())?;
-
-    if let Some(ref dir) = working_dir {
-        if !dir.trim().is_empty() {
-            cfg.recent_dirs.retain(|d| !d.eq_ignore_ascii_case(dir));
-            cfg.recent_dirs.insert(0, dir.clone());
-            cfg.recent_dirs.truncate(8);
-            if let Some(a) = cfg.agents.iter_mut().find(|a| a.id == id) {
-                a.working_dir = Some(dir.clone());
-            }
-            let _ = storage::save_config(&cfg);
-        }
+    let agent = state.agent(&id)?;
+    process::start_agent(&agent, working_dir.clone())?;
+    if let Some(dir) = working_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+    {
+        return state
+            .change(|cfg| {
+                if let Some(a) = cfg.agents.iter_mut().find(|a| a.id == id) {
+                    a.working_dir = Some(dir.to_owned());
+                }
+                cfg.recent_dirs.retain(|d| !d.eq_ignore_ascii_case(dir));
+                cfg.recent_dirs.insert(0, dir.to_owned());
+                cfg.recent_dirs.truncate(8);
+            })
+            .map_err(|e| format!("软件已启动，但未能保存工作目录：{e}"));
     }
-
-    process::start_agent(&agent, working_dir)?;
-    Ok(cfg.clone())
+    Ok(state.config.lock().unwrap().clone())
 }
 
 #[tauri::command]
@@ -446,10 +801,10 @@ pub fn run() {
     let silent_start = std::env::args_os()
         .skip(1)
         .any(|arg| arg == SILENT_START_ARG);
-    let first_run = !storage::config_exists();
-    let mut initial_config = storage::load_config();
+    let loaded = storage::load_config_with_status();
+    let mut initial_config = loaded.config;
 
-    if first_run {
+    if loaded.first_run {
         let discovered = scanner::scan_agents(&initial_config.scan_dirs, &initial_config.agents);
         for cand in discovered {
             initial_config.agents.push(AgentEntry {
@@ -487,14 +842,30 @@ pub fn run() {
         .manage(icons::IconCache::default())
         .manage(AppState {
             config: Mutex::new(initial_config),
+            config_warning: loaded.warning,
+            backup_failed: loaded.backup_failed,
+            window_actions: Mutex::new(()),
         })
         .setup(move |app| {
-            if cfg!(debug_assertions) {
-                app.handle().plugin(
-                    tauri_plugin_log::Builder::default()
-                        .level(log::LevelFilter::Info)
-                        .build(),
-                )?;
+            let mut logger = tauri_plugin_log::Builder::default().level(log::LevelFilter::Info);
+            if !cfg!(debug_assertions) {
+                logger = logger.targets([tauri_plugin_log::Target::new(
+                    tauri_plugin_log::TargetKind::LogDir { file_name: None },
+                )
+                .filter(|m| m.target() == module_path!())]);
+            }
+            // A read-only log directory must not prevent launching or repairing autostart.
+            let _ = app.handle().plugin(logger.build());
+
+            let repair = autostart::Registration::read(app.handle()).and_then(|reg| {
+                if reg.enabled && !reg.current() {
+                    reg.apply_autostart(true, || Ok(()))?;
+                    log::info!("已修复开机启动路径与静默启动参数");
+                }
+                Ok(())
+            });
+            if let Err(e) = repair {
+                log::warn!("未能核对或修复开机启动：{e}");
             }
 
             if let Err(e) = apply_shortcuts(
@@ -553,6 +924,7 @@ pub fn run() {
             updater::install_update,
             set_skipped_version,
             get_config,
+            get_config_warning,
             get_agent_icons,
             get_statuses,
             set_agent_window,

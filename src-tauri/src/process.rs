@@ -10,10 +10,26 @@ use sysinfo::{Process, ProcessesToUpdate, System};
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const DETACHED_PROCESS: u32 = 0x00000008;
 
-fn normalized_executable(path: &str) -> String {
-    path.replace('/', "\\")
-        .trim_start_matches(r"\\?\")
-        .to_lowercase()
+pub(crate) fn normalized_executable(path: &str) -> String {
+    let path = path.replace('/', "\\").to_lowercase();
+    if let Some(unc) = path.strip_prefix(r"\\?\unc\") {
+        format!(r"\\{unc}")
+    } else {
+        path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned()
+    }
+}
+
+fn squirrel_image(target: &Path, image: &Path) -> bool {
+    let Some(version_dir) = image.parent() else {
+        return false;
+    };
+    image.file_name() == target.file_name()
+        && version_dir.parent() == target.parent()
+        && version_dir
+            .file_name()
+            .and_then(OsStr::to_str)
+            .and_then(|name| name.strip_prefix("app-"))
+            .is_some_and(|v| !v.is_empty())
 }
 
 fn is_codex_desktop_image(path: &str) -> bool {
@@ -93,11 +109,15 @@ fn matches_agent_process(agent: &AgentEntry, proc_name: &str, proc_exe: &str) ->
         return is_codex_desktop_image(&lower_proc_exe);
     }
 
-    if agent.launch_mode == LaunchMode::Executable
-        && !lower_target.is_empty()
-        && lower_proc_exe == lower_target
-    {
-        return true;
+    if agent.launch_mode == LaunchMode::Executable {
+        if !lower_target.is_empty() && lower_proc_exe == lower_target {
+            return true;
+        }
+        if Path::new(&lower_target).is_absolute() && lower_target.ends_with(".exe") {
+            // Unreadable or unrelated images must never enter the name-only stop list.
+            return !lower_proc_exe.is_empty()
+                && squirrel_image(Path::new(&lower_target), Path::new(&lower_proc_exe));
+        }
     }
 
     if !agent.process_names.is_empty() {
@@ -152,9 +172,12 @@ pub fn get_agent_statuses(agents: &[AgentEntry]) -> Vec<AgentStatus> {
     agents
         .iter()
         .map(|agent| {
-            // Resolve native CLI symlinks once per refresh, not once per process.
+            // Resolve configured executable symlinks once per refresh, not once per process.
             let mut matching_agent = agent.clone();
-            if (agent.launch_mode == LaunchMode::CliTerminal || agent.kind == AgentKind::Router)
+            if (matches!(
+                agent.launch_mode,
+                LaunchMode::CliTerminal | LaunchMode::Executable
+            ) || agent.kind == AgentKind::Router)
                 && Path::new(&agent.executable_path).is_absolute()
                 && agent.executable_path.to_lowercase().ends_with(".exe")
             {
@@ -229,6 +252,92 @@ mod tests {
             tags: vec![],
             pinned: false,
             is_auto_detected: true,
+        }
+    }
+
+    #[test]
+    fn desktop_absolute_path_excludes_other_installations_and_unreadable_images() {
+        let mut editor = native_cli("editor", r"C:\Apps\Editor\editor.exe", "editor.exe");
+        editor.kind = AgentKind::Desktop;
+        editor.launch_mode = LaunchMode::Executable;
+        for path in [
+            r"D:\Other\editor.exe",
+            "",
+            r"C:\Apps\Editor2\app-1\editor.exe",
+            r"C:\Apps\Editor\tools\editor.exe",
+            r"C:\Apps\Editor\app-1\helper\editor.exe",
+            r"C:\Apps\Editor\app-1\helper.exe",
+        ] {
+            assert!(
+                !matches_agent_process(&editor, "editor.exe", path),
+                "{path}"
+            );
+        }
+        for path in [
+            r"\\?\C:\APPS\Editor\editor.exe",
+            r"c:/Apps/Editor/app-1.2.3/Editor.exe",
+        ] {
+            assert!(matches_agent_process(&editor, "editor.exe", path), "{path}");
+        }
+    }
+
+    #[test]
+    fn explicit_working_dir_must_be_a_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let valid = temp.path().to_str().unwrap();
+        let file = temp.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        for bad in [file, temp.path().join("missing")] {
+            let bad = bad.to_str().unwrap();
+            assert_eq!(
+                working_directory(Some(bad), Some(valid)).unwrap_err(),
+                format!("工作目录不存在或不是有效文件夹：{bad}")
+            );
+        }
+        assert_eq!(
+            working_directory(Some(&format!(" {valid} ")), None)
+                .unwrap()
+                .as_deref(),
+            Some(valid)
+        );
+        for empty in [None, Some("  ")] {
+            assert_eq!(
+                working_directory(empty, Some(valid)).unwrap().as_deref(),
+                Some(valid)
+            );
+            assert_eq!(
+                working_directory(empty, Some(r".\nonexistent-saved-dir")).unwrap(),
+                working_directory(None, None).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn windows_argument_quotes_and_backslashes() {
+        for (input, expected) in [
+            (
+                r#"--profile "C:\My Data\Profile 1""#,
+                vec!["--profile", r"C:\My Data\Profile 1"],
+            ),
+            (
+                r#"--dir="C:\Program Files\Demo""#,
+                vec![r"--dir=C:\Program Files\Demo"],
+            ),
+            (r"C:\Users\demo\file.txt", vec![r"C:\Users\demo\file.txt"]),
+            (
+                r#""C:\My Dir\\" plain\ \"quoted\" """#,
+                vec![r"C:\My Dir\", r"plain\", "\"quoted\"", ""],
+            ),
+            ("\t \"\"  例子", vec!["", "例子"]),
+            ("", vec![]),
+        ] {
+            assert_eq!(parse_windows_args(input).unwrap(), expected, "{input}");
+        }
+        for input in [r#"--bad "unclosed"#, r#"""#, r#""C:\My Dir\""#] {
+            assert_eq!(
+                parse_windows_args(input).unwrap_err(),
+                "启动参数中存在未闭合的双引号，请检查配置"
+            );
         }
     }
 
@@ -370,11 +479,78 @@ mod tests {
     }
 }
 
+fn working_directory(
+    explicit: Option<&str>,
+    saved: Option<&str>,
+) -> Result<Option<String>, String> {
+    if let Some(dir) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        if !Path::new(dir).is_dir() {
+            return Err(format!("工作目录不存在或不是有效文件夹：{dir}"));
+        }
+        return Ok(Some(dir.to_owned()));
+    }
+    Ok(saved
+        .map(str::trim)
+        .filter(|dir| Path::new(dir).is_dir())
+        .map(str::to_owned)
+        .or_else(|| {
+            std::env::var("USERPROFILE")
+                .ok()
+                .filter(|dir| Path::new(dir).is_dir())
+        }))
+}
+
+pub(crate) fn parse_windows_args(input: &str) -> Result<Vec<String>, String> {
+    use windows_sys::Win32::{Foundation::LocalFree, UI::Shell::CommandLineToArgvW};
+    if input.contains('\0') {
+        return Err("启动参数中不能包含空字符".into());
+    }
+    // argv[0] has different quoting rules. A final, unquoted sentinel is a separate
+    // argument exactly when the user's final quote is closed, even for runs of quotes.
+    const END: &str = "__launcher_end__";
+    let line: Vec<u16> = format!("launcher {input} {END}")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let mut count = 0;
+    let ptr = unsafe { CommandLineToArgvW(line.as_ptr(), &mut count) };
+    if ptr.is_null() {
+        return Err(format!(
+            "无法解析启动参数：{}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    struct Argv(*mut *mut u16);
+    impl Drop for Argv {
+        fn drop(&mut self) {
+            unsafe {
+                LocalFree(self.0.cast());
+            }
+        }
+    }
+    let argv = Argv(ptr);
+    // CommandLineToArgvW owns one allocation with count NUL-terminated strings.
+    let pointers = unsafe { std::slice::from_raw_parts(argv.0, count as usize) };
+    let mut args = Vec::new();
+    for &arg in pointers.iter().skip(1) {
+        let mut len = 0;
+        unsafe {
+            while *arg.add(len) != 0 {
+                len += 1;
+            }
+            args.push(String::from_utf16_lossy(std::slice::from_raw_parts(
+                arg, len,
+            )));
+        }
+    }
+    if args.pop().as_deref() != Some(END) {
+        return Err("启动参数中存在未闭合的双引号，请检查配置".into());
+    }
+    Ok(args)
+}
+
 pub fn start_agent(agent: &AgentEntry, override_dir: Option<String>) -> Result<(), String> {
-    let work_dir = override_dir
-        .filter(|d| !d.trim().is_empty())
-        .or_else(|| agent.working_dir.clone())
-        .filter(|d| Path::new(d).exists());
+    let work_dir = working_directory(override_dir.as_deref(), agent.working_dir.as_deref())?;
 
     match agent.launch_mode {
         LaunchMode::Appx => {
@@ -385,10 +561,7 @@ pub fn start_agent(agent: &AgentEntry, override_dir: Option<String>) -> Result<(
         }
         LaunchMode::Executable => {
             let mut cmd = Command::new(&agent.executable_path);
-            if !agent.args.trim().is_empty() {
-                let args: Vec<&str> = agent.args.split_whitespace().collect();
-                cmd.args(args);
-            }
+            cmd.args(parse_windows_args(&agent.args)?);
             if let Some(dir) = work_dir {
                 cmd.current_dir(dir);
             }

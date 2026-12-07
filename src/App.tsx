@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { Bot, EyeOff, Layers, LayoutGrid, Plus, Radar, Search, Settings, Sparkles } from 'lucide-react';
+import { AlertTriangle, Bot, EyeOff, Layers, LayoutGrid, Plus, Radar, Search, Settings, Sparkles, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AddEditModal } from './components/AddEditModal';
 import { AgentCard } from './components/AgentCard';
@@ -10,7 +10,7 @@ import { SettingsModal } from './components/SettingsModal';
 import { UpdateModal } from './components/UpdateModal';
 import { useLauncherUpdates } from './hooks/useLauncherUpdates';
 import type { AgentEntry, AgentStatus, LauncherConfig, ScanCandidate } from './types/agent';
-import { GROUP_ORDER } from './utils/agentVisuals';
+import { GROUP_ORDER, resolveNativeIcon } from './utils/agentVisuals';
 
 type FilterTab = 'all' | 'running' | 'pinned' | 'desktop' | 'cli' | 'service' | 'router';
 
@@ -34,6 +34,7 @@ export function App() {
     hide_shortcut: 'Ctrl+Alt+H',
   });
   const [statuses, setStatuses] = useState<Record<string, AgentStatus>>({});
+  const [icons, setIcons] = useState<Record<string, string>>({});
   const [search, setSearch] = useState('');
   const [tab, setTab] = useState<FilterTab>('all');
   const [groupedView, setGroupedView] = useState<boolean>(() => {
@@ -51,6 +52,7 @@ export function App() {
   const [showScan, setShowScan] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [configReady, setConfigReady] = useState(false);
+  const [configWarning, setConfigWarning] = useState<string | null>(null);
   const updates = useLauncherUpdates(config, configReady, setConfig);
   const [editingAgent, setEditingAgent] = useState<AgentEntry | null | undefined>(undefined);
   const [cliTarget, setCliTarget] = useState<AgentEntry | null>(null);
@@ -80,6 +82,9 @@ export function App() {
       const cfg = await invoke<LauncherConfig>('get_config');
       setConfig(cfg);
       setConfigReady(true);
+      void invoke<string | null>('get_config_warning')
+        .then(setConfigWarning)
+        .catch(() => {});
       await refreshStatuses();
     } catch (e) {
       showNotice(`加载配置失败: ${String(e)}`, true);
@@ -89,6 +94,26 @@ export function App() {
   useEffect(() => {
     void loadConfig();
   }, [loadConfig]);
+
+  const agentIconSignature = useMemo(
+    () => config.agents.map((a) => `${a.id}:${a.executable_path}:${a.launch_mode}`).join('|'),
+    [config.agents],
+  );
+
+  useEffect(() => {
+    if (!configReady) return;
+    let cancelled = false;
+    void invoke<Record<string, string>>('get_agent_icons')
+      .then((map) => {
+        if (!cancelled) setIcons(map);
+      })
+      .catch(() => {
+        // Ignore icon extraction failures and fall back to built-in SVG / monogram
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [configReady, agentIconSignature]);
 
   useEffect(() => {
     const unlisten = listen<string>('window-action-error', ({ payload }) => showNotice(payload, true));
@@ -174,8 +199,6 @@ export function App() {
       setConfig(cfg);
       showNotice(`已在终端启动 ${agent.name}`);
       setTimeout(() => void refreshStatuses(), 600);
-    } catch (e) {
-      showNotice(String(e), true);
     } finally {
       setAgentBusy(agent.id, false);
     }
@@ -313,6 +336,24 @@ export function App() {
   const runningCount = useMemo(
     () => config.agents.filter((a) => statuses[a.id]?.running).length,
     [config.agents, statuses],
+  );
+
+  const renderAgentCard = (agent: AgentEntry) => (
+    <AgentCard
+      key={agent.id}
+      agent={agent}
+      status={statuses[agent.id]}
+      icon={resolveNativeIcon(agent, config.agents, icons)}
+      busy={Boolean(busyIds[agent.id])}
+      onStart={handleStart}
+      onStop={handleStop}
+      onRestart={handleRestart}
+      onWindow={handleWindow}
+      onTogglePin={handleTogglePin}
+      onEdit={(a) => setEditingAgent(a)}
+      onDelete={handleDelete}
+      onOpenFolder={handleOpenFolder}
+    />
   );
 
   return (
@@ -456,6 +497,23 @@ export function App() {
       {/* Main Content */}
       <main className="flex-1 overflow-y-auto px-6 py-5">
         <div className="mx-auto max-w-6xl">
+          {configWarning && (
+            <div
+              role="alert"
+              className="mb-4 flex items-start gap-2.5 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs text-amber-200"
+            >
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+              <p className="flex-1 leading-relaxed break-words">{configWarning}</p>
+              <button
+                type="button"
+                onClick={() => setConfigWarning(null)}
+                aria-label="忽略提示"
+                className="rounded-lg p-1 text-amber-300/80 transition hover:bg-amber-500/20 hover:text-amber-100"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
           {filteredAgents.length === 0 ? (
             <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-800 py-20 text-center">
               <Bot className="h-10 w-10 text-slate-600" />
@@ -478,44 +536,14 @@ export function App() {
                     <div className="h-px flex-1 bg-slate-800/70" />
                   </div>
                   <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                    {section.items.map((agent) => (
-                      <AgentCard
-                        key={agent.id}
-                        agent={agent}
-                        status={statuses[agent.id]}
-                        busy={Boolean(busyIds[agent.id])}
-                        onStart={handleStart}
-                        onStop={handleStop}
-                        onRestart={handleRestart}
-                        onWindow={handleWindow}
-                        onTogglePin={handleTogglePin}
-                        onEdit={(a) => setEditingAgent(a)}
-                        onDelete={handleDelete}
-                        onOpenFolder={handleOpenFolder}
-                      />
-                    ))}
+                    {section.items.map(renderAgentCard)}
                   </div>
                 </section>
               ))}
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-              {filteredAgents.map((agent) => (
-                <AgentCard
-                  key={agent.id}
-                  agent={agent}
-                  status={statuses[agent.id]}
-                  busy={Boolean(busyIds[agent.id])}
-                  onStart={handleStart}
-                  onStop={handleStop}
-                  onRestart={handleRestart}
-                  onWindow={handleWindow}
-                  onTogglePin={handleTogglePin}
-                  onEdit={(a) => setEditingAgent(a)}
-                  onDelete={handleDelete}
-                  onOpenFolder={handleOpenFolder}
-                />
-              ))}
+              {filteredAgents.map(renderAgentCard)}
             </div>
           )}
         </div>

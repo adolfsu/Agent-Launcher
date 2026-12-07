@@ -15,12 +15,15 @@ import {
   Trash2,
   Wrench,
 } from 'lucide-react';
+import { useState } from 'react';
 import type { AgentEntry, AgentStatus } from '../types/agent';
 import { getAgentVisualTheme } from '../utils/agentVisuals';
+import { AgentBrandIcon } from './AgentBrandIcon';
 
 interface AgentCardProps {
   agent: AgentEntry;
   status?: AgentStatus;
+  icon?: { src: string; inherited: boolean } | null;
   busy?: boolean;
   onStart: (agent: AgentEntry) => void;
   onStop: (agent: AgentEntry, force: boolean) => void;
@@ -43,6 +46,7 @@ const kindMeta = {
 export function AgentCard({
   agent,
   status,
+  icon = null,
   busy = false,
   onStart,
   onStop,
@@ -53,11 +57,14 @@ export function AgentCard({
   onDelete,
   onOpenFolder,
 }: AgentCardProps) {
+  const [failedIconSrc, setFailedIconSrc] = useState<string | null>(null);
   const running = status?.running ?? false;
   const windowState = status?.window_state ?? 'none';
   const meta = kindMeta[agent.kind] ?? kindMeta.custom;
   const KindIcon = meta.Icon;
   const theme = getAgentVisualTheme(agent);
+  const showNativeIcon = Boolean(icon && icon.src !== failedIconSrc);
+  const isCli = agent.kind === 'cli';
 
   return (
     <div
@@ -79,17 +86,41 @@ export function AgentCard({
         {/* Header */}
         <div className="flex items-start justify-between gap-2">
           <div className="flex min-w-0 flex-1 items-start gap-3">
-            {/* Brand Monogram Tile + Kind Corner Badge */}
+            {/* Native Icon / Brand SVG / Monogram Tile + Kind Corner Badge */}
             <div className="relative shrink-0">
-              <div
-                className={`flex h-10 w-10 items-center justify-center rounded-xl font-mono text-sm font-bold tracking-tight ring-1 ${theme.badgeClass}`}
-                aria-hidden="true"
-              >
-                {theme.monogram}
-              </div>
+              {showNativeIcon && icon ? (
+                <div
+                  className={`flex h-10 w-10 items-center justify-center overflow-hidden rounded-xl p-1.5 ring-1 ${
+                    icon.inherited && isCli
+                      ? 'bg-slate-950/90 ring-violet-500/45'
+                      : 'bg-slate-950/75 ring-slate-700/80'
+                  }`}
+                >
+                  <img
+                    src={icon.src}
+                    alt=""
+                    draggable={false}
+                    onError={() => setFailedIconSrc(icon.src)}
+                    className="h-full w-full object-contain"
+                  />
+                </div>
+              ) : (
+                <div
+                  className={`flex h-10 w-10 items-center justify-center rounded-xl font-mono text-sm font-bold tracking-tight ring-1 ${theme.badgeClass}`}
+                  aria-hidden="true"
+                >
+                  {theme.brandKey ? (
+                    <AgentBrandIcon brand={theme.brandKey} className="h-5 w-5" />
+                  ) : (
+                    theme.monogram
+                  )}
+                </div>
+              )}
               <span
                 title={meta.label}
-                className="absolute -right-1 -bottom-1 flex h-4.5 w-4.5 items-center justify-center rounded-md border border-slate-900 bg-slate-800 text-slate-200 shadow-sm"
+                className={`absolute -right-1 -bottom-1 flex h-4.5 w-4.5 items-center justify-center rounded-md border border-slate-900 shadow-sm ${
+                  isCli ? 'bg-violet-600 text-white' : 'bg-slate-800 text-slate-200'
+                }`}
               >
                 <KindIcon className="h-2.5 w-2.5" />
               </span>
