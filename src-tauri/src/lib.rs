@@ -1,6 +1,7 @@
 mod icons;
 mod models;
 mod process;
+mod proxy;
 mod registry;
 mod replacement;
 mod scanner;
@@ -8,7 +9,9 @@ mod storage;
 mod updater;
 mod windows;
 
-use models::{AgentEntry, AgentStatus, LauncherConfig, ScanCandidate};
+use models::{
+    AgentEntry, AgentFolder, AgentStatus, LauncherConfig, ProxyConfig, ProxyStatus, ScanCandidate,
+};
 use std::sync::Mutex;
 use tauri::{
     menu::{Menu, MenuItem},
@@ -27,6 +30,7 @@ struct AppState {
     backup_failed: bool,
     // Cover both selecting the entries and changing their windows (including deletion).
     window_actions: Mutex<()>,
+    status_monitor: Mutex<process::StatusMonitor>,
 }
 
 impl AppState {
@@ -156,7 +160,11 @@ async fn get_agent_icons(
 #[tauri::command]
 fn get_statuses(state: State<AppState>) -> Vec<AgentStatus> {
     let cfg = state.config.lock().unwrap().clone();
-    let mut statuses = process::get_agent_statuses(&cfg.agents);
+    let mut statuses = state
+        .status_monitor
+        .lock()
+        .unwrap()
+        .sample_statuses(&cfg.agents);
     windows::fill_states(&cfg.agents, &mut statuses);
     statuses
 }
@@ -247,7 +255,15 @@ async fn delete_agent(app: AppHandle, id: String) -> Result<LauncherConfig, Stri
             agent.clone()
         };
         windows::restore_hidden_windows(&agent)?;
-        state.change(|cfg| cfg.agents.retain(|a| a.id != id))
+        state.change(|cfg| {
+            cfg.agents.retain(|a| a.id != id);
+            for folder in &mut cfg.folders {
+                folder.agent_ids.retain(|aid| aid != &id);
+            }
+            if cfg.proxy_config.vpn_agent_id.as_deref() == Some(id.as_str()) {
+                cfg.proxy_config.vpn_agent_id = None;
+            }
+        })
     })
     .await
     .map_err(|e| format!("恢复窗口并移除条目失败: {e}"))?
@@ -781,6 +797,86 @@ async fn restart_agent(
 }
 
 #[tauri::command]
+fn save_folders(
+    state: State<AppState>,
+    folders: Vec<AgentFolder>,
+) -> Result<LauncherConfig, String> {
+    state.change(|cfg| {
+        let valid_ids: std::collections::HashSet<&str> =
+            cfg.agents.iter().map(|a| a.id.as_str()).collect();
+        let mut seen_agents = std::collections::HashSet::new();
+        let mut cleaned = Vec::new();
+        for mut folder in folders {
+            let name = folder.name.trim().to_string();
+            if name.is_empty() {
+                continue;
+            }
+            folder.name = name;
+            if folder.id.trim().is_empty() {
+                folder.id = Uuid::new_v4().to_string();
+            }
+            folder
+                .agent_ids
+                .retain(|aid| valid_ids.contains(aid.as_str()) && seen_agents.insert(aid.clone()));
+            cleaned.push(folder);
+        }
+        cfg.folders = cleaned;
+    })
+}
+
+#[tauri::command]
+fn update_proxy_config(
+    state: State<AppState>,
+    proxy_config: ProxyConfig,
+) -> Result<LauncherConfig, String> {
+    state.change(|cfg| {
+        let normalize = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let server = proxy_config.proxy_server.trim();
+        cfg.proxy_config = ProxyConfig {
+            vpn_agent_id: normalize(proxy_config.vpn_agent_id),
+            proxy_server: if server.is_empty() {
+                models::default_proxy_server()
+            } else {
+                server.to_string()
+            },
+            mihomo_api_url: normalize(proxy_config.mihomo_api_url),
+            mihomo_secret: normalize(proxy_config.mihomo_secret),
+        };
+    })
+}
+
+#[tauri::command]
+async fn get_proxy_status(state: State<'_, AppState>) -> Result<ProxyStatus, String> {
+    let (agents, proxy_cfg) = {
+        let cfg = state.config.lock().unwrap();
+        (cfg.agents.clone(), cfg.proxy_config.clone())
+    };
+    proxy::get_proxy_status(&agents, &proxy_cfg).await
+}
+
+#[tauri::command]
+async fn set_system_proxy(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<ProxyStatus, String> {
+    let (agents, proxy_cfg) = {
+        let cfg = state.config.lock().unwrap();
+        (cfg.agents.clone(), cfg.proxy_config.clone())
+    };
+    proxy::toggle_system_proxy(&agents, &proxy_cfg, enabled).await
+}
+
+#[tauri::command]
+async fn set_proxy_mode(state: State<'_, AppState>, mode: String) -> Result<ProxyStatus, String> {
+    let (agents, proxy_cfg) = {
+        let cfg = state.config.lock().unwrap();
+        (cfg.agents.clone(), cfg.proxy_config.clone())
+    };
+    proxy::set_mihomo_mode(&proxy_cfg, &mode).await?;
+    proxy::get_proxy_status(&agents, &proxy_cfg).await
+}
+
+#[tauri::command]
 fn open_agent_folder(state: State<AppState>, id: String) -> Result<(), String> {
     let agent = {
         let cfg = state.config.lock().unwrap();
@@ -845,6 +941,7 @@ pub fn run() {
             config_warning: loaded.warning,
             backup_failed: loaded.backup_failed,
             window_actions: Mutex::new(()),
+            status_monitor: Mutex::new(process::StatusMonitor::default()),
         })
         .setup(move |app| {
             let mut logger = tauri_plugin_log::Builder::default().level(log::LevelFilter::Info);
@@ -943,7 +1040,12 @@ pub fn run() {
             start_agent,
             stop_agent,
             restart_agent,
-            open_agent_folder
+            open_agent_folder,
+            save_folders,
+            update_proxy_config,
+            get_proxy_status,
+            set_system_proxy,
+            set_proxy_mode
         ])
         .run(tauri::generate_context!())
         .expect("error while building tauri application");

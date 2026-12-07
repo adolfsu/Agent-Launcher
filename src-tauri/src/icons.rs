@@ -262,7 +262,7 @@ $app = $apps | Where-Object { $_.GetAttribute('Id') -eq $env:AGENT_ICON_APP_ID }
 if (!$app) { return }
 $visual = $app.SelectSingleNode("./*[local-name()='VisualElements']")
 $logos = @(
-    if ($visual) { $visual.GetAttribute('Square150x150Logo'); $visual.GetAttribute('Square44x44Logo') }
+    if ($visual) { $visual.GetAttribute('Square44x44Logo'); $visual.GetAttribute('Square150x150Logo') }
     $logo = $manifest.SelectSingleNode("/*[local-name()='Package']/*[local-name()='Properties']/*[local-name()='Logo']")
     if ($logo) { $logo.InnerText }
 )
@@ -354,8 +354,77 @@ fn resolve_logo(root: &Path, logo: &str) -> Option<String> {
             return None;
         }
         png::Decoder::new(png.as_slice()).read_info().ok()?;
-        Some(data_url(&png))
+        let trimmed = trim_transparent_png(&png).unwrap_or(png);
+        Some(data_url(&trimmed))
     })
+}
+
+/// Trims excessive transparent padding (common in Windows Appx tile logos such as Codex)
+/// so the visible icon fills the avatar nicely with a small balanced margin.
+fn trim_transparent_png(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut decoder = png::Decoder::new(raw);
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    let w = info.width as usize;
+    let h = info.height as usize;
+    if w == 0 || h == 0 || buf.len() < w * h * 4 {
+        return None;
+    }
+
+    let (mut min_x, mut min_y) = (w, h);
+    let (mut max_x, mut max_y) = (0usize, 0usize);
+    for y in 0..h {
+        for x in 0..w {
+            let alpha = buf[(y * w + x) * 4 + 3];
+            if alpha > 12 {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if min_x > max_x || min_y > max_y {
+        return None;
+    }
+
+    let content_w = max_x - min_x + 1;
+    let content_h = max_y - min_y + 1;
+    let content_side = content_w.max(content_h);
+    let orig_side = w.max(h);
+    // Only re-encode when transparent padding wastes a noticeable portion of the canvas.
+    if content_side * 100 >= orig_side * 78 {
+        return None;
+    }
+
+    let pad = (content_side / 16).max(2);
+    let out_side = content_side + pad * 2;
+    let mut out = vec![0u8; out_side * out_side * 4];
+    let offset_x = (out_side - content_w) / 2;
+    let offset_y = (out_side - content_h) / 2;
+
+    for row in 0..content_h {
+        let src_start = ((min_y + row) * w + min_x) * 4;
+        let dst_start = ((offset_y + row) * out_side + offset_x) * 4;
+        out[dst_start..dst_start + content_w * 4]
+            .copy_from_slice(&buf[src_start..src_start + content_w * 4]);
+    }
+
+    let mut encoded = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut encoded, out_side as u32, out_side as u32);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().ok()?;
+        writer.write_image_data(&out).ok()?;
+        writer.finish().ok()?;
+    }
+    Some(encoded)
 }
 
 #[cfg(test)]

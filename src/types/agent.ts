@@ -1,6 +1,8 @@
-export type AgentKind = 'desktop' | 'cli' | 'service' | 'router' | 'custom';
+export type AgentKind = 'desktop' | 'cli' | 'service' | 'router' | 'vpn' | 'custom';
 
 export type LaunchMode = 'executable' | 'appx' | 'cli_terminal' | 'command';
+
+export type ActivityState = 'idle' | 'busy';
 
 export interface AgentEntry {
   id: string;
@@ -25,6 +27,32 @@ export interface AgentStatus {
   instance_count: number;
   memory_mb: number;
   window_state: 'visible' | 'hidden' | 'none';
+  activity: ActivityState;
+  cpu_percent: number;
+  io_kbps: number;
+}
+
+export interface AgentFolder {
+  id: string;
+  name: string;
+  agent_ids: string[];
+}
+
+export interface ProxyConfig {
+  vpn_agent_id: string | null;
+  proxy_server: string;
+  mihomo_api_url: string | null;
+  mihomo_secret: string | null;
+}
+
+export interface ProxyStatus {
+  enabled: boolean;
+  server: string;
+  vpn_running: boolean;
+  vpn_agent_id: string | null;
+  vpn_agent_name: string | null;
+  mihomo_reachable: boolean;
+  mihomo_mode: string | null;
 }
 
 export interface ScanCandidate {
@@ -50,6 +78,8 @@ export interface LauncherConfig {
   recent_dirs: string[];
   toggle_shortcut: string | null;
   hide_shortcut: string | null;
+  folders: AgentFolder[];
+  proxy_config: ProxyConfig;
 }
 
 export type UpdateSource = 'cnb' | 'github';

@@ -1,11 +1,16 @@
-use crate::models::{AgentEntry, AgentKind, AgentStatus, LaunchMode, WindowState};
+use crate::models::{ActivityState, AgentEntry, AgentKind, AgentStatus, LaunchMode, WindowState};
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use sysinfo::{Process, ProcessesToUpdate, System};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::System::Threading::{
+    GetProcessIoCounters, OpenProcess, IO_COUNTERS, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const DETACHED_PROCESS: u32 = 0x00000008;
@@ -30,6 +35,20 @@ fn squirrel_image(target: &Path, image: &Path) -> bool {
             .and_then(OsStr::to_str)
             .and_then(|name| name.strip_prefix("app-"))
             .is_some_and(|v| !v.is_empty())
+}
+
+fn workbuddy_image(target: &Path, image: &Path) -> bool {
+    // WorkBuddy.exe hands off to versions\<version>\WorkBuddy-app.exe and exits.
+    if !target.ends_with("workbuddy.exe") || !image.ends_with("workbuddy-app.exe") {
+        return false;
+    }
+    let (Some(root), Some(version_dir)) = (target.parent(), image.parent()) else {
+        return false;
+    };
+    version_dir.parent() == Some(root.join("versions").as_path())
+        && version_dir
+            .file_name()
+            .is_some_and(|v| v.as_encoded_bytes().first().is_some_and(u8::is_ascii_digit))
 }
 
 fn is_codex_desktop_image(path: &str) -> bool {
@@ -113,10 +132,12 @@ fn matches_agent_process(agent: &AgentEntry, proc_name: &str, proc_exe: &str) ->
         if !lower_target.is_empty() && lower_proc_exe == lower_target {
             return true;
         }
-        if Path::new(&lower_target).is_absolute() && lower_target.ends_with(".exe") {
+        let target = Path::new(&lower_target);
+        if target.is_absolute() && lower_target.ends_with(".exe") {
             // Unreadable or unrelated images must never enter the name-only stop list.
+            let image = Path::new(&lower_proc_exe);
             return !lower_proc_exe.is_empty()
-                && squirrel_image(Path::new(&lower_target), Path::new(&lower_proc_exe));
+                && (squirrel_image(target, image) || workbuddy_image(target, image));
         }
     }
 
@@ -227,9 +248,251 @@ pub fn get_agent_statuses(agents: &[AgentEntry]) -> Vec<AgentStatus> {
                 instance_count,
                 memory_mb: memory_bytes / (1024 * 1024),
                 window_state: WindowState::None,
+                activity: ActivityState::Idle,
+                cpu_percent: 0.0,
+                io_kbps: 0,
             }
         })
         .collect()
+}
+
+fn process_io_bytes(pid: u32) -> u64 {
+    unsafe {
+        let handle: HANDLE = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return 0;
+        }
+        let mut counters = std::mem::zeroed::<IO_COUNTERS>();
+        let ok = GetProcessIoCounters(handle, &mut counters);
+        CloseHandle(handle);
+        if ok != 0 {
+            counters
+                .ReadTransferCount
+                .saturating_add(counters.WriteTransferCount)
+                .saturating_add(counters.OtherTransferCount)
+        } else {
+            0
+        }
+    }
+}
+
+fn is_active_worker_child(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "git.exe"
+            | "rg.exe"
+            | "ripgrep.exe"
+            | "cargo.exe"
+            | "rustc.exe"
+            | "python.exe"
+            | "python3.exe"
+            | "pytest.exe"
+            | "uv.exe"
+            | "npm.exe"
+            | "pnpm.exe"
+            | "yarn.exe"
+            | "bun.exe"
+            | "tsc.exe"
+            | "esbuild.exe"
+            | "go.exe"
+            | "gcc.exe"
+            | "clang.exe"
+            | "cl.exe"
+            | "msbuild.exe"
+            | "cmake.exe"
+            | "ninja.exe"
+            | "curl.exe"
+    )
+}
+
+#[derive(Default)]
+struct ActivityHistory {
+    prev_io_bytes: u64,
+    prev_sample: Option<Instant>,
+    consecutive_active: u8,
+    consecutive_idle: u8,
+    state: ActivityState,
+}
+
+impl ActivityHistory {
+    fn update(&mut self, sample_active: bool) -> ActivityState {
+        if sample_active {
+            self.consecutive_active = self.consecutive_active.saturating_add(1);
+            self.consecutive_idle = 0;
+            if self.consecutive_active >= 2 {
+                self.state = ActivityState::Busy;
+            }
+        } else {
+            self.consecutive_idle = self.consecutive_idle.saturating_add(1);
+            self.consecutive_active = 0;
+            if self.consecutive_idle >= 2 {
+                self.state = ActivityState::Idle;
+            }
+        }
+        self.state
+    }
+}
+
+pub struct StatusMonitor {
+    sys: System,
+    history: HashMap<String, ActivityHistory>,
+}
+
+impl Default for StatusMonitor {
+    fn default() -> Self {
+        let mut sys = System::new();
+        sys.refresh_processes(ProcessesToUpdate::All, true);
+        Self {
+            sys,
+            history: HashMap::new(),
+        }
+    }
+}
+
+impl StatusMonitor {
+    pub fn sample_statuses(&mut self, agents: &[AgentEntry]) -> Vec<AgentStatus> {
+        let now = Instant::now();
+        self.sys.refresh_processes(ProcessesToUpdate::All, true);
+
+        // Build parent -> children map once per refresh so descendant lookup is O(V+E).
+        let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut pid_names: HashMap<u32, String> = HashMap::new();
+        let mut pid_cpu: HashMap<u32, f32> = HashMap::new();
+        for (pid, proc_info) in self.sys.processes() {
+            let u = pid.as_u32();
+            pid_names.insert(u, proc_info.name().to_string_lossy().into_owned());
+            pid_cpu.insert(u, proc_info.cpu_usage());
+            if let Some(parent) = proc_info.parent() {
+                children_map.entry(parent.as_u32()).or_default().push(u);
+            }
+        }
+
+        let active_agent_ids: HashSet<&str> = agents.iter().map(|a| a.id.as_str()).collect();
+        self.history
+            .retain(|id, _| active_agent_ids.contains(id.as_str()));
+
+        agents
+            .iter()
+            .map(|agent| {
+                let mut matching_agent = agent.clone();
+                if (matches!(
+                    agent.launch_mode,
+                    LaunchMode::CliTerminal | LaunchMode::Executable
+                ) || agent.kind == AgentKind::Router)
+                    && Path::new(&agent.executable_path).is_absolute()
+                    && agent.executable_path.to_lowercase().ends_with(".exe")
+                {
+                    if let Ok(path) = std::fs::canonicalize(&agent.executable_path) {
+                        matching_agent.executable_path = path.to_string_lossy().into_owned();
+                    }
+                }
+
+                let mut pids = Vec::new();
+                let mut owners = Vec::new();
+                let mut memory_bytes: u64 = 0;
+
+                for (pid, proc_info) in self.sys.processes() {
+                    let proc_name = proc_info.name().to_string_lossy();
+                    let proc_exe = proc_info
+                        .exe()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_default();
+
+                    let ancestors =
+                        process_ancestors(&self.sys, proc_info).map(|p| (p.name(), p.exe()));
+                    if matches_process_with_ancestors(
+                        &matching_agent,
+                        &proc_name,
+                        &proc_exe,
+                        ancestors,
+                    ) {
+                        pids.push(pid.as_u32());
+                        if matches!(
+                            agent.launch_mode,
+                            LaunchMode::CliTerminal | LaunchMode::Command
+                        ) {
+                            console_owners(&self.sys, proc_info, &mut owners);
+                        }
+                        memory_bytes += proc_info.memory();
+                    }
+                }
+
+                let running = !pids.is_empty();
+                let instance_count = if pids.is_empty() {
+                    0
+                } else if matches!(agent.launch_mode, LaunchMode::CliTerminal) {
+                    pids.len()
+                } else {
+                    1
+                };
+
+                let (activity, cpu_percent, io_kbps) = if !running {
+                    self.history.remove(&agent.id);
+                    (ActivityState::Idle, 0.0, 0)
+                } else {
+                    // Collect full descendant tree for CPU / IO / active worker checks.
+                    let mut tree_pids: HashSet<u32> = HashSet::new();
+                    let mut stack: Vec<u32> = pids.clone();
+                    let mut has_worker_child = false;
+                    let root_set: HashSet<u32> = pids.iter().copied().collect();
+                    while let Some(p) = stack.pop() {
+                        if !tree_pids.insert(p) {
+                            continue;
+                        }
+                        if !root_set.contains(&p) {
+                            if let Some(name) = pid_names.get(&p) {
+                                if is_active_worker_child(name) {
+                                    has_worker_child = true;
+                                }
+                            }
+                        }
+                        if let Some(kids) = children_map.get(&p) {
+                            stack.extend(kids.iter().copied());
+                        }
+                    }
+
+                    let cpu_sum: f32 = tree_pids
+                        .iter()
+                        .filter_map(|p| pid_cpu.get(p))
+                        .copied()
+                        .sum();
+                    let io_total: u64 = tree_pids.iter().map(|p| process_io_bytes(*p)).sum();
+
+                    let entry = self.history.entry(agent.id.clone()).or_default();
+                    let io_kbps = if let Some(prev_at) = entry.prev_sample {
+                        let elapsed = now.saturating_duration_since(prev_at).as_secs_f64();
+                        if elapsed >= 0.2 {
+                            let delta = io_total.saturating_sub(entry.prev_io_bytes);
+                            ((delta as f64 / elapsed) / 1024.0) as u64
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    entry.prev_io_bytes = io_total;
+                    entry.prev_sample = Some(now);
+
+                    let sample_active = cpu_sum >= 4.0 || io_kbps >= 24 || has_worker_child;
+                    let state = entry.update(sample_active);
+                    ((state), (cpu_sum * 10.0).round() / 10.0, io_kbps)
+                };
+
+                AgentStatus {
+                    id: agent.id.clone(),
+                    running,
+                    pids,
+                    console_owners: owners,
+                    instance_count,
+                    memory_mb: memory_bytes / (1024 * 1024),
+                    window_state: WindowState::None,
+                    activity,
+                    cpu_percent,
+                    io_kbps,
+                }
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -279,6 +542,42 @@ mod tests {
         ] {
             assert!(matches_agent_process(&editor, "editor.exe", path), "{path}");
         }
+    }
+
+    #[test]
+    fn workbuddy_follows_its_bootstrap_to_its_own_versioned_runtime() {
+        let entry = AgentEntry {
+            kind: AgentKind::Desktop,
+            launch_mode: LaunchMode::Executable,
+            ..native_cli(
+                "workbuddy",
+                r"D:\Software\WorkBuddy\WorkBuddy.exe",
+                "WorkBuddy.exe",
+            )
+        };
+        let matches = |path: &str| {
+            let name = Path::new(path).file_name().unwrap().to_str().unwrap();
+            matches_agent_process(&entry, name, path)
+        };
+        for image in [
+            r"D:\Software\WorkBuddy\WorkBuddy.exe",
+            r"D:\Software\WorkBuddy\versions\5.12.3\WorkBuddy-app.exe",
+            r"\\?\D:\SOFTWARE\WorkBuddy\versions\6.0.0-beta.1\WorkBuddy-App.exe",
+        ] {
+            assert!(matches(image), "{image}");
+        }
+        for image in [
+            r"D:\Software\WorkBuddy-Other\versions\5.12.3\WorkBuddy-app.exe",
+            r"C:\Software\WorkBuddy\versions\5.12.3\WorkBuddy-app.exe",
+            r"D:\Software\WorkBuddy\WorkBuddy-app.exe",
+            r"D:\Software\WorkBuddy\versions\tools\WorkBuddy-app.exe",
+            r"D:\Software\WorkBuddy\versions\5.12.3\tools\WorkBuddy-app.exe",
+            r"D:\Software\WorkBuddy\versions\5.12.3\node.exe",
+            r"D:\Software\WorkBuddy\versions\5.12.3\sandbox-center.exe",
+        ] {
+            assert!(!matches(image), "{image}");
+        }
+        assert!(!matches_agent_process(&entry, "WorkBuddy-app.exe", ""));
     }
 
     #[test]
@@ -476,6 +775,19 @@ mod tests {
             "claude.exe",
             r"D:\Software\Claude Code\claude.exe"
         ));
+    }
+
+    #[test]
+    fn activity_history_debounces_busy_and_idle_transitions() {
+        let mut h = ActivityHistory::default();
+        assert_eq!(h.update(true), ActivityState::Idle);
+        assert_eq!(h.update(true), ActivityState::Busy);
+        // Single idle blip should not drop Busy state
+        assert_eq!(h.update(false), ActivityState::Busy);
+        assert_eq!(h.update(true), ActivityState::Busy);
+        // Two consecutive idle samples return to Idle
+        assert_eq!(h.update(false), ActivityState::Busy);
+        assert_eq!(h.update(false), ActivityState::Idle);
     }
 }
 

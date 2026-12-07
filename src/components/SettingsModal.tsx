@@ -1,15 +1,24 @@
 import { invoke } from '@tauri-apps/api/core';
-import { Keyboard, RotateCcw, Settings, Trash2, X } from 'lucide-react';
+import { Keyboard, RotateCcw, Settings, Shield, Trash2, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { LauncherUpdates } from './LauncherUpdates';
 import type { useLauncherUpdates } from '../hooks/useLauncherUpdates';
+import type { AgentEntry, ProxyConfig } from '../types/agent';
 
 interface SettingsModalProps {
   currentShortcut: string | null;
   currentHideShortcut: string | null;
   currentAutoCheck: boolean;
+  currentProxyConfig: ProxyConfig;
+  agents: AgentEntry[];
   updates: ReturnType<typeof useLauncherUpdates>;
-  onSaveSettings: (shortcut: string | null, hideShortcut: string | null, autostart: boolean, autoCheck: boolean) => Promise<void>;
+  onSaveSettings: (
+    shortcut: string | null,
+    hideShortcut: string | null,
+    autostart: boolean,
+    autoCheck: boolean,
+    proxyConfig: ProxyConfig,
+  ) => Promise<void>;
   onClose: () => void;
 }
 
@@ -92,7 +101,10 @@ function mapKeyEventToShortcut(e: KeyboardEvent): { shortcut?: string; error?: s
 export function SettingsModal({
   currentShortcut,
   currentHideShortcut,
-  currentAutoCheck, updates,
+  currentAutoCheck,
+  currentProxyConfig,
+  agents,
+  updates,
   onSaveSettings,
   onClose,
 }: SettingsModalProps) {
@@ -103,6 +115,7 @@ export function SettingsModal({
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [autoCheck, setAutoCheck] = useState(currentAutoCheck);
+  const [proxyDraft, setProxyDraft] = useState<ProxyConfig>(currentProxyConfig);
   const [configPath, setConfigPath] = useState('');
   const [autostart, setAutostart] = useState<boolean | null>(null);
   const [autostartError, setAutostartError] = useState<string | null>(null);
@@ -185,7 +198,7 @@ export function SettingsModal({
     setSaving(true);
     setSaveError(null);
     try {
-      await onSaveSettings(drafts.panel, drafts.hide, autostart, autoCheck);
+      await onSaveSettings(drafts.panel, drafts.hide, autostart, autoCheck, proxyDraft);
       onClose();
     } catch (e) {
       setSaveError(String(e));
@@ -301,6 +314,72 @@ export function SettingsModal({
             );
           })}
           {registrationWarning && <p role="alert" className="text-xs text-amber-300">{registrationWarning}</p>}
+
+          {/* Proxy & Clash Verge Settings */}
+          <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4">
+            <div className="flex items-center gap-2">
+              <Shield className="h-4 w-4 text-cyan-400" />
+              <h3 className="text-sm font-medium text-slate-100">代理与 Clash Verge 联动</h3>
+            </div>
+            <p className="mt-1 text-xs text-slate-400">
+              默认自动读取 Clash Verge Rev 本地配置；留空即使用自动探测值。
+            </p>
+            <div className="mt-3 space-y-2.5 text-xs">
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">关联 VPN 客户端（开启代理前自动检测并启动）</label>
+                <select
+                  value={proxyDraft.vpn_agent_id ?? ''}
+                  onChange={(e) =>
+                    setProxyDraft((p) => ({ ...p, vpn_agent_id: e.target.value || null }))
+                  }
+                  className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-slate-100 outline-none focus:border-cyan-500"
+                >
+                  <option value="">自动匹配（优先 Clash Verge / VPN 类型）</option>
+                  {agents.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="mb-1 block text-[11px] text-slate-400">系统代理地址</label>
+                  <input
+                    value={proxyDraft.proxy_server}
+                    onChange={(e) =>
+                      setProxyDraft((p) => ({ ...p, proxy_server: e.target.value }))
+                    }
+                    placeholder="127.0.0.1:7897"
+                    className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-cyan-500"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] text-slate-400">Mihomo 控制接口（可选）</label>
+                  <input
+                    value={proxyDraft.mihomo_api_url ?? ''}
+                    onChange={(e) =>
+                      setProxyDraft((p) => ({ ...p, mihomo_api_url: e.target.value || null }))
+                    }
+                    placeholder="自动探测（如 127.0.0.1:9097）"
+                    className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-cyan-500"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">Mihomo 接口密钥 Secret（可选）</label>
+                <input
+                  type="password"
+                  value={proxyDraft.mihomo_secret ?? ''}
+                  onChange={(e) =>
+                    setProxyDraft((p) => ({ ...p, mihomo_secret: e.target.value || null }))
+                  }
+                  placeholder="留空则自动从 Clash Verge 配置读取"
+                  className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-cyan-500"
+                />
+              </div>
+            </div>
+          </div>
 
           {/* Config Path Info */}
           {configPath && (

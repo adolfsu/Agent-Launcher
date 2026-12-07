@@ -9,6 +9,7 @@ import {
   RotateCw,
   Route,
   Server,
+  Shield,
   Skull,
   Square,
   Terminal,
@@ -40,6 +41,7 @@ const kindMeta = {
   cli: { label: 'CLI', Icon: Terminal, color: 'bg-violet-500/15 text-violet-300 border-violet-500/25' },
   service: { label: '服务', Icon: Server, color: 'bg-amber-500/15 text-amber-300 border-amber-500/25' },
   router: { label: '中转 / 路由', Icon: Route, color: 'bg-teal-500/15 text-teal-300 border-teal-500/25' },
+  vpn: { label: 'VPN / 代理', Icon: Shield, color: 'bg-cyan-500/15 text-cyan-300 border-cyan-500/25' },
   custom: { label: '自定义', Icon: Wrench, color: 'bg-slate-500/20 text-slate-300 border-slate-500/30' },
 };
 

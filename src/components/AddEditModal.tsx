@@ -118,7 +118,7 @@ export function AddEditModal({ initial, onClose, onSave }: AddEditModalProps) {
                   const val = e.target.value as AgentKind;
                   setKind(val);
                   if (val === 'cli') setLaunchMode('cli_terminal');
-                  else if (val === 'desktop' || val === 'router') setLaunchMode('executable');
+                  else if (val === 'desktop' || val === 'router' || val === 'vpn') setLaunchMode('executable');
                 }}
                 className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100 outline-none focus:border-indigo-500"
               >
@@ -126,6 +126,7 @@ export function AddEditModal({ initial, onClose, onSave }: AddEditModalProps) {
                 <option value="cli">CLI 命令行</option>
                 <option value="service">本地服务</option>
                 <option value="router">中转 / 路由</option>
+                <option value="vpn">VPN / 代理</option>
                 <option value="custom">自定义</option>
               </select>
             </div>

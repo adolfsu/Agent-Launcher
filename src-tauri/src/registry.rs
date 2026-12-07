@@ -315,5 +315,18 @@ pub fn builtin_signatures() -> Vec<AgentSignature> {
             description: "Qwen Code 终端编程 Agent",
             tags: &["CLI", "Coding"],
         },
+        AgentSignature {
+            id: "clash-verge",
+            name: "Clash Verge",
+            kind: AgentKind::Vpn,
+            launch_mode: LaunchMode::Executable,
+            exe_names: &["clash-verge.exe", "Clash Verge.exe"],
+            cli_cmds: &[],
+            appx_prefix: None,
+            path_hint: Some("clash verge"),
+            process_names: &["clash-verge.exe", "Clash Verge.exe"],
+            description: "Clash Verge Rev 代理客户端（支持系统代理与模式联动）",
+            tags: &["VPN", "Proxy"],
+        },
     ]
 }

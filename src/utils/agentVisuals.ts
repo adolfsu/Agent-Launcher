@@ -196,6 +196,14 @@ const BRAND_RULES: BrandRule[] = [
     badgeClass: 'bg-indigo-500/20 text-indigo-300 ring-indigo-500/40',
     accentBarClass: 'bg-indigo-400/80',
   },
+  {
+    match: (sig, name) => sig === 'clash-verge' || name.includes('clash'),
+    monogram: 'CV',
+    brandKey: null,
+    family: 'clash-verge',
+    badgeClass: 'bg-cyan-500/20 text-cyan-300 ring-cyan-500/40',
+    accentBarClass: 'bg-cyan-400/80',
+  },
 ];
 
 const FALLBACK_PALETTE: Array<{ badgeClass: string; accentBarClass: string }> = [
@@ -310,5 +318,6 @@ export const GROUP_ORDER: { key: 'pinned' | AgentKind; label: string }[] = [
   { key: 'cli', label: 'CLI 命令行' },
   { key: 'router', label: '中转 / 路由' },
   { key: 'service', label: '本地服务' },
+  { key: 'vpn', label: 'VPN / 代理' },
   { key: 'custom', label: '自定义软件' },
 ];

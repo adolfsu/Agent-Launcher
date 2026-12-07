@@ -7,6 +7,7 @@ pub enum AgentKind {
     Cli,
     Service,
     Router,
+    Vpn,
     Custom,
 }
 
@@ -36,6 +37,14 @@ pub struct AgentEntry {
     pub is_auto_detected: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ActivityState {
+    #[default]
+    Idle,
+    Busy,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentStatus {
     pub id: String,
@@ -46,6 +55,12 @@ pub struct AgentStatus {
     pub instance_count: usize,
     pub memory_mb: u64,
     pub window_state: WindowState,
+    #[serde(default)]
+    pub activity: ActivityState,
+    #[serde(default)]
+    pub cpu_percent: f32,
+    #[serde(default)]
+    pub io_kbps: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +99,52 @@ fn auto_check_default() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentFolder {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub agent_ids: Vec<String>,
+}
+
+pub fn default_proxy_server() -> String {
+    "127.0.0.1:7897".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProxyConfig {
+    #[serde(default)]
+    pub vpn_agent_id: Option<String>,
+    #[serde(default = "default_proxy_server")]
+    pub proxy_server: String,
+    #[serde(default)]
+    pub mihomo_api_url: Option<String>,
+    #[serde(default)]
+    pub mihomo_secret: Option<String>,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            vpn_agent_id: None,
+            proxy_server: default_proxy_server(),
+            mihomo_api_url: None,
+            mihomo_secret: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProxyStatus {
+    pub enabled: bool,
+    pub server: String,
+    pub vpn_running: bool,
+    pub vpn_agent_id: Option<String>,
+    pub vpn_agent_name: Option<String>,
+    pub mihomo_reachable: bool,
+    pub mihomo_mode: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LauncherConfig {
     pub agents: Vec<AgentEntry>,
@@ -97,6 +158,10 @@ pub struct LauncherConfig {
     pub auto_check_update: bool,
     #[serde(default)]
     pub skipped_version: Option<String>,
+    #[serde(default)]
+    pub folders: Vec<AgentFolder>,
+    #[serde(default)]
+    pub proxy_config: ProxyConfig,
 }
 
 impl Default for LauncherConfig {
@@ -117,6 +182,8 @@ impl Default for LauncherConfig {
             hide_shortcut: default_hide_shortcut(),
             auto_check_update: true,
             skipped_version: None,
+            folders: Vec::new(),
+            proxy_config: ProxyConfig::default(),
         }
     }
 }
@@ -134,5 +201,7 @@ mod tests {
         assert_eq!(cfg.skipped_version, None);
         assert_eq!(cfg.hide_shortcut, None);
         assert_eq!(cfg.scan_dirs, [r"E:\Tools"]);
+        assert!(cfg.folders.is_empty());
+        assert_eq!(cfg.proxy_config.proxy_server, "127.0.0.1:7897");
     }
 }
