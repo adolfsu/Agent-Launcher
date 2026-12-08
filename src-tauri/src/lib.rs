@@ -1,3 +1,5 @@
+mod cli;
+mod credentials;
 mod folders;
 mod icons;
 mod models;
@@ -8,6 +10,7 @@ mod replacement;
 mod scanner;
 mod status;
 mod storage;
+mod store_app;
 mod updater;
 mod windows;
 
@@ -30,6 +33,7 @@ struct AppState {
     config: Mutex<LauncherConfig>,
     config_warning: Option<String>,
     backup_failed: bool,
+    save_after_handoff: bool,
     // Cover both selecting the entries and changing their windows (including deletion).
     window_actions: Mutex<()>,
     status_monitor: status::StatusSampler,
@@ -61,6 +65,7 @@ impl AppState {
         let mut cfg = self.config.lock().unwrap();
         let mut next = cfg.clone();
         edit(&mut next)?;
+        next.revision = cfg.revision.checked_add(1).ok_or("配置版本已超出范围")?;
         self.save(&next)?;
         *cfg = next.clone();
         Ok(next)
@@ -195,11 +200,38 @@ async fn hide_all_windows(app: AppHandle) -> Result<usize, String> {
 }
 
 #[tauri::command]
-async fn scan_system(state: State<'_, AppState>) -> Result<Vec<ScanCandidate>, String> {
+async fn scan_system_report(state: State<'_, AppState>) -> Result<scanner::ScanReport, String> {
     let cfg = state.config.lock().unwrap().clone();
     tauri::async_runtime::spawn_blocking(move || scanner::scan_agents(&cfg.scan_dirs, &cfg.agents))
         .await
-        .map_err(|e| format!("扫描系统失败: {e}"))
+        .map_err(|e| format!("扫描系统失败: {e}"))?
+}
+
+#[tauri::command]
+async fn scan_system(state: State<'_, AppState>) -> Result<Vec<ScanCandidate>, String> {
+    scan_system_report(state)
+        .await
+        .map(|report| report.candidates)
+}
+
+impl From<ScanCandidate> for AgentEntry {
+    fn from(cand: ScanCandidate) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            name: cand.name,
+            signature_id: cand.signature_id,
+            kind: cand.kind,
+            launch_mode: cand.launch_mode,
+            executable_path: cand.executable_path,
+            args: cand.args,
+            working_dir: cand.working_dir,
+            process_names: cand.process_names,
+            description: cand.description,
+            tags: cand.tags,
+            pinned: false,
+            is_auto_detected: true,
+        }
+    }
 }
 
 #[tauri::command]
@@ -215,21 +247,7 @@ fn import_candidates(
                     || (a.signature_id.is_some() && a.signature_id == cand.signature_id)
             });
             if !exists {
-                cfg.agents.push(AgentEntry {
-                    id: Uuid::new_v4().to_string(),
-                    name: cand.name,
-                    signature_id: cand.signature_id,
-                    kind: cand.kind,
-                    launch_mode: cand.launch_mode,
-                    executable_path: cand.executable_path,
-                    args: cand.args,
-                    working_dir: cand.working_dir,
-                    process_names: cand.process_names,
-                    description: cand.description,
-                    tags: cand.tags,
-                    pinned: false,
-                    is_auto_detected: true,
-                });
+                cfg.agents.push(cand.into());
             }
         }
     })
@@ -237,15 +255,23 @@ fn import_candidates(
 
 #[tauri::command]
 fn upsert_agent(state: State<AppState>, mut agent: AgentEntry) -> Result<LauncherConfig, String> {
-    state.change(|cfg| {
+    let _action = state.window_actions.lock().unwrap();
+    state.try_change(|cfg| {
         if agent.id.trim().is_empty() {
             agent.id = Uuid::new_v4().to_string();
         }
         if let Some(existing) = cfg.agents.iter_mut().find(|a| a.id == agent.id) {
+            if registry::target_changed(existing, &agent) {
+                windows::restore_hidden_windows(existing)?;
+                if existing.signature_id.is_some() || existing.is_auto_detected {
+                    registry::clear_identity(&mut agent, &existing.process_names);
+                }
+            }
             *existing = agent;
         } else {
             cfg.agents.push(agent);
         }
+        Ok(())
     })
 }
 
@@ -652,10 +678,15 @@ fn update_settings(
     hide_shortcut: Option<String>,
     autostart: bool,
     auto_check_update: Option<bool>,
+    proxy_config: Option<ProxyConfig>,
 ) -> Result<LauncherConfig, String> {
     let mut cfg = state.config.lock().unwrap();
     let normalize = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let mut next = cfg.clone();
+    next.revision = cfg.revision.checked_add(1).ok_or("配置版本已超出范围")?;
+    if let Some(proxy) = proxy_config {
+        next.proxy_config = edited_proxy_config(proxy, &cfg.proxy_config)?;
+    }
     if let Some(auto) = auto_check_update {
         next.auto_check_update = auto;
     }
@@ -672,8 +703,10 @@ fn update_settings(
     }
     let previous_autostart = autostart::Registration::read(&app)?;
 
-    if let Err(err) = apply_shortcuts(&app, &next) {
-        let _ = apply_shortcuts(&app, &cfg);
+    if let Err(mut err) = apply_shortcuts(&app, &next) {
+        if let Err(e) = apply_shortcuts(&app, &cfg) {
+            err.push_str(&format!("；恢复快捷键失败：{e}"));
+        }
         return Err(err);
     }
 
@@ -743,13 +776,16 @@ fn get_config_file_path() -> String {
 }
 
 #[tauri::command]
-fn start_agent(
-    state: State<AppState>,
+async fn start_agent(
+    state: State<'_, AppState>,
     id: String,
     working_dir: Option<String>,
 ) -> Result<LauncherConfig, String> {
     let agent = state.agent(&id)?;
-    process::start_agent(&agent, working_dir.clone())?;
+    let dir = working_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || process::start_agent(&agent, dir))
+        .await
+        .map_err(|e| e.to_string())??;
     if let Some(dir) = working_dir
         .as_deref()
         .map(str::trim)
@@ -771,17 +807,34 @@ fn start_agent(
 
 #[tauri::command]
 async fn stop_agent(state: State<'_, AppState>, id: String, force: bool) -> Result<(), String> {
-    let agent = {
+    let _switch = state.proxy_switch.lock().await;
+    let (agent, lease, associated) = {
         let cfg = state.config.lock().unwrap();
-        cfg.agents
+        let agent = cfg
+            .agents
             .iter()
             .find(|a| a.id == id)
             .cloned()
-            .ok_or_else(|| "未找到该 Agent".to_string())?
+            .ok_or_else(|| "未找到该 Agent".to_string())?;
+        let associated =
+            proxy::resolve_vpn_agent(&cfg.agents, &cfg.proxy_config).is_some_and(|a| a.id == id);
+        (
+            agent,
+            proxy::ProxyLease::before_stop(&id, &cfg.agents, &cfg.proxy_config)?,
+            associated,
+        )
     };
-    tauri::async_runtime::spawn_blocking(move || process::stop_agent(&agent, force))
-        .await
-        .map_err(|e| format!("任务执行失败: {}", e))?
+    // Only the client associated with an active lease needs the switch lock through exit.
+    let _guard = (associated || lease.is_some()).then_some(_switch);
+    tauri::async_runtime::spawn_blocking(move || {
+        process::stop_agent(&agent, force)?;
+        if let Some(lease) = lease {
+            lease.restore()?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {}", e))?
 }
 
 #[tauri::command]
@@ -790,17 +843,38 @@ async fn restart_agent(
     id: String,
     working_dir: Option<String>,
 ) -> Result<(), String> {
-    let agent = {
+    let switch = state.proxy_switch.lock().await;
+    let agent = state.agent(&id)?;
+    let lease = proxy::ProxyLease::for_agent(&id)?;
+    let associated = {
         let cfg = state.config.lock().unwrap();
-        cfg.agents
-            .iter()
-            .find(|a| a.id == id)
-            .cloned()
-            .ok_or_else(|| "未找到该 Agent".to_string())?
+        proxy::resolve_vpn_agent(&cfg.agents, &cfg.proxy_config).is_some_and(|vpn| vpn.id == id)
     };
-    tauri::async_runtime::spawn_blocking(move || process::restart_agent(&agent, working_dir))
-        .await
-        .map_err(|e| format!("任务执行失败: {}", e))?
+    let _guard = (associated || lease.is_some()).then_some(switch);
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = process::restart_agent(&agent, working_dir);
+        if let (Err(err), Some(lease)) = (&result, lease) {
+            if !process::get_agent_statuses(std::slice::from_ref(&agent))
+                .iter()
+                .any(|s| s.running)
+            {
+                lease
+                    .restore()
+                    .map_err(|restore| format!("{err}；恢复系统代理失败：{restore}"))?;
+            }
+        }
+        result
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {}", e))?
+}
+
+#[tauri::command]
+fn apply_folder_action_config(
+    state: State<AppState>,
+    action: folders::FolderAction,
+) -> Result<LauncherConfig, String> {
+    state.try_change(|cfg| folders::apply(cfg, action))
 }
 
 #[tauri::command]
@@ -808,9 +882,7 @@ fn apply_folder_action(
     state: State<AppState>,
     action: folders::FolderAction,
 ) -> Result<Vec<AgentFolder>, String> {
-    state
-        .try_change(|cfg| folders::apply(cfg, action))
-        .map(|cfg| cfg.folders)
+    apply_folder_action_config(state, action).map(|cfg| cfg.folders)
 }
 
 #[tauri::command]
@@ -841,25 +913,38 @@ fn save_folders(
     })
 }
 
+fn edited_proxy_config(
+    mut next: ProxyConfig,
+    previous: &ProxyConfig,
+) -> Result<ProxyConfig, String> {
+    let normalize = |v: Option<String>| v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    next.vpn_agent_id = normalize(next.vpn_agent_id);
+    next.mihomo_api_url = normalize(next.mihomo_api_url);
+    next.proxy_server =
+        normalize(Some(next.proxy_server)).unwrap_or_else(models::default_proxy_server);
+    proxy::validate_settings(&next)?;
+    next.mihomo_secret_dpapi = match next.mihomo_secret.take() {
+        Some(raw) => normalize(Some(raw))
+            .as_deref()
+            .map(credentials::protect)
+            .transpose()?,
+        None if next.mihomo_api_url == previous.mihomo_api_url => {
+            previous.mihomo_secret_dpapi.clone()
+        }
+        None => None,
+    };
+    next.has_mihomo_secret = next.mihomo_secret_dpapi.is_some();
+    Ok(next)
+}
+
 #[tauri::command]
 fn update_proxy_config(
     state: State<AppState>,
     proxy_config: ProxyConfig,
 ) -> Result<LauncherConfig, String> {
-    state.change(|cfg| {
-        let normalize =
-            |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        let server = proxy_config.proxy_server.trim();
-        cfg.proxy_config = ProxyConfig {
-            vpn_agent_id: normalize(proxy_config.vpn_agent_id),
-            proxy_server: if server.is_empty() {
-                models::default_proxy_server()
-            } else {
-                server.to_string()
-            },
-            mihomo_api_url: normalize(proxy_config.mihomo_api_url),
-            mihomo_secret: normalize(proxy_config.mihomo_secret),
-        };
+    state.try_change(|cfg| {
+        cfg.proxy_config = edited_proxy_config(proxy_config, &cfg.proxy_config)?;
+        Ok(())
     })
 }
 
@@ -876,8 +961,14 @@ async fn get_proxy_status(state: State<'_, AppState>) -> Result<ProxyStatus, Str
 async fn set_system_proxy(
     state: State<'_, AppState>,
     enabled: bool,
+    expected_enabled: Option<bool>,
 ) -> Result<ProxyStatus, String> {
     let _switch = state.proxy_switch.lock().await;
+    if let Some(expected) = expected_enabled {
+        if proxy::read_system_proxy()?.0 != expected {
+            return Err("系统代理状态已改变，请重新确认".into());
+        }
+    }
     let (agents, proxy_cfg) = {
         let cfg = state.config.lock().unwrap();
         (cfg.agents.clone(), cfg.proxy_config.clone())
@@ -941,39 +1032,91 @@ fn set_window_theme(window: tauri::WebviewWindow, theme: String) -> Result<bool,
     }
 }
 
+fn initial_state(updating: bool) -> AppState {
+    let loaded = storage::load_config_with_status(updating);
+    let mut initial_config = loaded.config;
+
+    let mut warning = loaded.warning;
+    let mut needs_save = loaded.deferred_save;
+    for agent in &mut initial_config.agents {
+        let original = agent.clone();
+        registry::repair_identity(agent);
+        process::refresh_codex_path(agent);
+        needs_save |= *agent != original;
+    }
+    if !loaded.backup_failed && (loaded.first_run || initial_config.scan_pending) {
+        initial_config.scan_pending = true;
+        match scanner::scan_agents(&initial_config.scan_dirs, &initial_config.agents) {
+            Ok(report) => {
+                for cand in report.candidates.into_iter().filter(|c| !c.already_added) {
+                    initial_config.agents.push(cand.into());
+                }
+                initial_config.scan_pending = !report.warnings.is_empty();
+                if initial_config.scan_pending {
+                    warning = Some(report.warnings.join("；"));
+                }
+                needs_save = true;
+            }
+            Err(e) => {
+                warning = Some(e);
+            }
+        }
+    }
+    if needs_save && !loaded.backup_failed && !updating {
+        if let Err(e) = storage::save_config(&initial_config) {
+            warning = Some(e);
+        }
+    }
+
+    AppState {
+        config: Mutex::new(initial_config),
+        config_warning: warning,
+        backup_failed: loaded.backup_failed,
+        save_after_handoff: updating && needs_save && !loaded.backup_failed,
+        window_actions: Mutex::new(()),
+        status_monitor: status::StatusSampler::default(),
+        proxy_switch: tokio::sync::Mutex::new(()),
+    }
+}
+
+#[tauri::command]
+fn confirm_launcher_ready(
+    handoff: State<Mutex<Option<replacement::Handoff>>>,
+    state: State<AppState>,
+) -> Result<(), String> {
+    let mut pending = handoff.lock().unwrap();
+    if let Some(h) = pending.as_ref() {
+        h.confirm().map_err(|e| e.to_string())?;
+        *pending = None;
+        if state.save_after_handoff {
+            state.save(&state.config.lock().unwrap())?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    if replacement::wait_for_previous().is_err() {
+    if let Some(code) = cli::run_session() {
+        std::process::exit(code);
+    }
+    if let Some(result) = replacement::run_watcher() {
+        if let Err(e) = result {
+            eprintln!("更新恢复失败：{e}");
+        }
         return;
     }
+    let handoff = match replacement::wait_for_previous() {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("更新交接失败：{e}");
+            return;
+        }
+    };
     let silent_start = std::env::args_os()
         .skip(1)
         .any(|arg| arg == SILENT_START_ARG);
-    let loaded = storage::load_config_with_status();
-    let mut initial_config = loaded.config;
-
-    if loaded.first_run {
-        let discovered = scanner::scan_agents(&initial_config.scan_dirs, &initial_config.agents);
-        for cand in discovered {
-            initial_config.agents.push(AgentEntry {
-                id: Uuid::new_v4().to_string(),
-                name: cand.name,
-                signature_id: cand.signature_id,
-                kind: cand.kind,
-                launch_mode: cand.launch_mode,
-                executable_path: cand.executable_path,
-                args: cand.args,
-                working_dir: cand.working_dir,
-                process_names: cand.process_names,
-                description: cand.description,
-                tags: cand.tags,
-                pinned: false,
-                is_auto_detected: true,
-            });
-        }
-        let _ = storage::save_config(&initial_config);
-    }
-
+    let updating = handoff.is_some();
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             if !args.iter().skip(1).any(|arg| arg == SILENT_START_ARG) {
@@ -986,17 +1129,11 @@ pub fn run() {
         ))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .manage(Mutex::new(handoff))
         .manage(updater::UpdaterState::default())
         .manage(icons::IconCache::default())
-        .manage(AppState {
-            config: Mutex::new(initial_config),
-            config_warning: loaded.warning,
-            backup_failed: loaded.backup_failed,
-            window_actions: Mutex::new(()),
-            status_monitor: status::StatusSampler::default(),
-            proxy_switch: tokio::sync::Mutex::new(()),
-        })
         .setup(move |app| {
+            app.manage(initial_state(updating));
             let mut logger = tauri_plugin_log::Builder::default().level(log::LevelFilter::Info);
             if !cfg!(debug_assertions) {
                 logger = logger.targets([tauri_plugin_log::Target::new(
@@ -1075,12 +1212,14 @@ pub fn run() {
             set_skipped_version,
             get_config,
             get_config_warning,
+            confirm_launcher_ready,
             get_agent_icons,
             get_statuses,
             set_agent_window,
             hide_all_windows,
             shortcut_warning,
             scan_system,
+            scan_system_report,
             import_candidates,
             upsert_agent,
             delete_agent,
@@ -1096,6 +1235,7 @@ pub fn run() {
             open_agent_folder,
             save_folders,
             apply_folder_action,
+            apply_folder_action_config,
             update_proxy_config,
             get_proxy_status,
             set_system_proxy,

@@ -20,6 +20,7 @@ use windows_sys::Win32::{
     },
 };
 
+const WATCH_UPDATE: &str = "--watch-portable-update";
 const AFTER_UPDATE: &str = "--after-portable-update";
 fn wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(Some(0)).collect()
@@ -32,7 +33,7 @@ fn owned(h: HANDLE) -> io::Result<OwnedHandle> {
     }
 }
 fn backup(exe: &Path, id: Uuid) -> PathBuf {
-    exe.with_file_name(format!(".agent-launcher-previous-{id}.tmp"))
+    exe.with_file_name(format!("AgentLauncher-previous-{id}.exe"))
 }
 fn event_name(id: Uuid) -> Vec<u16> {
     wide(OsStr::new(&format!(r"Local\AgentLauncher.Update.{id}")))
@@ -103,24 +104,51 @@ pub fn replace_and_start(exe: &Path, file: NamedTempFile, silent: bool) -> io::R
 
 // Called before Tauri's single-instance plugin so the new process never wakes or
 // forwards its launch arguments to the still-exiting old instance.
-pub fn wait_for_previous() -> io::Result<()> {
-    let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() != Some(OsStr::new(AFTER_UPDATE)) {
-        return Ok(());
+pub struct Handoff {
+    initialized: OwnedHandle,
+}
+impl Handoff {
+    pub fn confirm(&self) -> io::Result<()> {
+        if unsafe { SetEvent(self.initialized.as_raw_handle()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
-    wait_args(args, &std::env::current_exe()?)
 }
 
-fn wait_args(mut args: impl Iterator<Item = std::ffi::OsString>, exe: &Path) -> io::Result<()> {
-    let pid: u32 = args
+fn phase(id: Uuid, stage: &str) -> Vec<u16> {
+    wide(OsStr::new(&format!(
+        r"Local\AgentLauncher.Update.{id}.{stage}"
+    )))
+}
+fn create_event(name: &[u16]) -> io::Result<OwnedHandle> {
+    owned(unsafe { CreateEventW(ptr::null(), 1, 0, name.as_ptr()) })
+}
+
+fn process_args(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> io::Result<(OwnedHandle, Uuid, bool)> {
+    let pid = args
         .next()
         .and_then(|v| v.to_str()?.parse().ok())
         .ok_or(io::ErrorKind::InvalidInput)?;
-    let id: Uuid = args
+    let id = args
         .next()
         .and_then(|v| v.to_str()?.parse().ok())
         .ok_or(io::ErrorKind::InvalidInput)?;
-    let parent = owned(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) })?;
+    Ok((
+        owned(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) })?,
+        id,
+        args.any(|s| s == "--silent"),
+    ))
+}
+
+pub fn wait_for_previous() -> io::Result<Option<Handoff>> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(OsStr::new(AFTER_UPDATE)) {
+        return Ok(None);
+    }
+    let (parent, id, silent) = process_args(args)?;
     let ready = owned(unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, event_name(id).as_ptr()) })?;
     if unsafe { SetEvent(ready.as_raw_handle()) } == 0 {
         return Err(io::Error::last_os_error());
@@ -128,6 +156,65 @@ fn wait_args(mut args: impl Iterator<Item = std::ffi::OsString>, exe: &Path) -> 
     if unsafe { WaitForSingleObject(parent.as_raw_handle(), 60_000) } != WAIT_OBJECT_0 {
         return Err(io::Error::other("旧版没有按时退出"));
     }
-    let _ = fs::remove_file(backup(exe, id));
-    Ok(())
+    let exe = std::env::current_exe()?;
+    let old = backup(&exe, id);
+    if !old.exists() {
+        // 0.4.0 originally staged a non-executable backup name.
+        fs::rename(
+            exe.with_file_name(format!(".agent-launcher-previous-{id}.tmp")),
+            &old,
+        )?;
+    }
+    let initialized = create_event(&phase(id, "initialized"))?;
+    let armed = create_event(&phase(id, "watching"))?;
+    let mut cmd = Command::new(&exe);
+    cmd.arg(WATCH_UPDATE)
+        .arg(std::process::id().to_string())
+        .arg(id.to_string());
+    if silent {
+        cmd.arg("--silent");
+    }
+    let watcher = cmd.spawn()?;
+    let handles = [armed.as_raw_handle(), watcher.as_raw_handle()];
+    if unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 15_000) } != WAIT_OBJECT_0 {
+        return Err(io::Error::other(format!(
+            "未能监控更新，旧版保存在 {}",
+            old.display()
+        )));
+    }
+    Ok(Some(Handoff { initialized }))
+}
+
+pub fn run_watcher() -> Option<io::Result<()>> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(OsStr::new(WATCH_UPDATE)) {
+        return None;
+    }
+    Some((|| {
+        let (child, id, silent) = process_args(args)?;
+        let exe = std::env::current_exe()?;
+        let old = backup(&exe, id);
+        let initialized = owned(unsafe {
+            OpenEventW(PROCESS_SYNCHRONIZE, 0, phase(id, "initialized").as_ptr())
+        })?;
+        let armed =
+            owned(unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, phase(id, "watching").as_ptr()) })?;
+        if unsafe { SetEvent(armed.as_raw_handle()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let handles = [initialized.as_raw_handle(), child.as_raw_handle()];
+        match unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, u32::MAX) } {
+            WAIT_OBJECT_0 => fs::remove_file(old),
+            n if n == WAIT_OBJECT_0 + 1 => {
+                replace(&exe, &old, None)?;
+                let mut cmd = Command::new(exe);
+                if silent {
+                    cmd.arg("--silent");
+                }
+                cmd.spawn()?;
+                Ok(())
+            }
+            _ => Err(io::Error::last_os_error()),
+        }
+    })())
 }

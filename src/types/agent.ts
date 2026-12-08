@@ -50,7 +50,8 @@ export interface ProxyConfig {
   vpn_agent_id: string | null;
   proxy_server: string;
   mihomo_api_url: string | null;
-  mihomo_secret: string | null;
+  has_mihomo_secret: boolean;
+  mihomo_secret?: string | null;
 }
 
 export interface ProxyStatus {
@@ -78,7 +79,13 @@ export interface ScanCandidate {
   already_added: boolean;
 }
 
+export interface ScanReport {
+  candidates: ScanCandidate[];
+  warnings: string[];
+}
+
 export interface LauncherConfig {
+  revision: number;
   auto_check_update: boolean;
   skipped_version: string | null;
   agents: AgentEntry[];

@@ -6,6 +6,7 @@ import type { ProxyStatus } from '../types/agent';
 interface ProxyPillProps {
   status: ProxyStatus | null;
   busy: boolean;
+  readFailed: boolean;
   onToggle: (enable: boolean) => void;
   onChangeMode: (mode: 'rule' | 'global' | 'direct') => void;
   onOpenVpnApp: () => void;
@@ -21,6 +22,7 @@ const MODE_LABELS: Record<string, string> = {
 export function ProxyPill({
   status,
   busy,
+  readFailed,
   onToggle,
   onChangeMode,
   onOpenVpnApp,
@@ -69,6 +71,7 @@ export function ProxyPill({
     };
   }, [open]);
 
+  const unknownLabel = readFailed ? '代理读取失败' : '正在读取代理';
   const enabled = status?.enabled ?? false;
   const modeKey = status?.mihomo_mode?.toLowerCase() ?? null;
   const modeLabel = modeKey ? MODE_LABELS[modeKey] ?? modeKey : null;
@@ -84,10 +87,10 @@ export function ProxyPill({
       >
         <button
           type="button"
-          disabled={busy}
-          onClick={() => onToggle(!enabled)}
+          disabled={busy || !status}
+          onClick={() => status && onToggle(!enabled)}
           title={
-            enabled
+            !status ? unknownLabel : enabled
               ? `系统代理已开启 (${status?.server ?? ''})，点击关闭`
               : `系统代理已关闭，点击开启${status?.vpn_agent_name ? `（自动检测 ${status.vpn_agent_name}）` : ''}`
           }
@@ -98,7 +101,7 @@ export function ProxyPill({
           ) : (
             <ShieldOff className="h-3.5 w-3.5 opacity-60" />
           )}
-          <span>{enabled ? '代理已开' : '代理已关'}</span>
+          <span>{!status ? unknownLabel : enabled ? '代理已开' : '代理已关'}</span>
           {enabled && modeLabel && (
             <span className="rounded bg-cyan-500/20 px-1.5 py-0.5 text-[10px] font-semibold">
               {modeLabel}
@@ -131,7 +134,7 @@ export function ProxyPill({
               <div>
                 <div className="font-semibold text-slate-100">Clash Verge 代理控制</div>
                 <div className="mt-0.5 font-mono text-[11px] text-slate-400">
-                  {status?.server || '127.0.0.1:7897'}
+                  {status?.server || unknownLabel}
                 </div>
               </div>
               <span
@@ -141,14 +144,14 @@ export function ProxyPill({
                     : 'bg-slate-800 text-slate-400'
                 }`}
               >
-                {status?.vpn_running ? '客户端运行中' : '客户端未运行'}
+                {!status ? '状态未知' : status.vpn_running ? '客户端运行中' : '客户端未运行'}
               </span>
             </div>
 
             <div className="mt-2.5">
               <div className="mb-1.5 flex items-center justify-between text-[11px] text-slate-400">
                 <span>代理模式</span>
-                {!status?.mihomo_reachable && (
+                {status && !status.mihomo_reachable && (
                   <span className="text-[10px] text-amber-400/90">内核 API 未连接</span>
                 )}
               </div>

@@ -4,6 +4,7 @@ export interface ProxyController {
   poll(
     fetcher: () => Promise<ProxyStatus>,
     onUpdate: (status: ProxyStatus) => void,
+    onError?: (err: unknown) => void,
   ): Promise<boolean>;
   runAction(
     executor: () => Promise<ProxyStatus>,
@@ -19,7 +20,7 @@ export function createProxyController(): ProxyController {
   let inFlight = false;
 
   return {
-    async poll(fetcher, onUpdate) {
+    async poll(fetcher, onUpdate, onError) {
       if (inFlight) return false;
       const mySeq = ++seq;
       try {
@@ -29,7 +30,8 @@ export function createProxyController(): ProxyController {
           return true;
         }
         return false;
-      } catch {
+      } catch (err) {
+        if (!inFlight && mySeq === seq) onError?.(err);
         return false;
       }
     },

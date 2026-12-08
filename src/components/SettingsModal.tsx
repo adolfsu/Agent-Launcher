@@ -414,13 +414,18 @@ export function SettingsModal({
                   type="password"
                   value={proxyDraft.mihomo_secret ?? ''}
                   onChange={(e) =>
-                    setProxyDraft((p) => ({ ...p, mihomo_secret: e.target.value || null }))
+                    setProxyDraft((p) => ({ ...p, mihomo_secret: e.target.value }))
                   }
-                  placeholder="留空时仅同一探测接口复用本地密钥"
+                  placeholder={currentProxyConfig.has_mihomo_secret ? '已保存密钥，输入以替换' : '留空使用自动探测'}
                   className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-cyan-500"
                 />
+                {currentProxyConfig.has_mihomo_secret && (
+                  <button type="button" className="mt-1 text-xs text-cyan-400" onClick={() => setProxyDraft(p => ({ ...p, mihomo_secret: p.mihomo_secret === '' ? undefined : '' }))}>
+                    {proxyDraft.mihomo_secret === '' ? '将清除已保存密钥 · 撤销' : '清除已保存密钥'}
+                  </button>
+                )}
                 <p className="mt-1 text-[11px] leading-relaxed text-slate-500">
-                  留空仅在连接自动探测到的同一本地接口时复用 Clash Verge 本地密钥；手填其他控制接口地址时，请填写该接口自身的密钥。
+                  密钥由当前 Windows 账户保护。更换控制接口时，请重新填写该接口的密钥。
                 </p>
               </div>
             </div>

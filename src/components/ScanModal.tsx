@@ -1,12 +1,12 @@
 import { open } from '@tauri-apps/plugin-dialog';
 import { CheckCircle2, FolderPlus, Loader2, RefreshCw, Trash2, X } from 'lucide-react';
-import { useEffect, useState } from 'react';
-import type { ScanCandidate } from '../types/agent';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { ScanCandidate, ScanReport } from '../types/agent';
 
 interface ScanModalProps {
   scanDirs: string[];
   onUpdateScanDirs: (dirs: string[]) => Promise<void>;
-  onScan: () => Promise<ScanCandidate[]>;
+  onScan: () => Promise<ScanReport>;
   onImport: (candidates: ScanCandidate[]) => Promise<void>;
   onClose: () => void;
 }
@@ -23,10 +23,18 @@ export function ScanModal({
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [importing, setImporting] = useState(false);
 
-  const runScan = async () => {
+  const [error, setError] = useState('');
+  const [warnings, setWarnings] = useState<string[]>([]);
+  const sequence = useRef(0);
+  const runScan = useCallback(async () => {
+    const request = ++sequence.current;
+    setError('');
+    setWarnings([]);
     setLoading(true);
     try {
-      const list = await onScan();
+      const { candidates: list, warnings: issues } = await onScan();
+      if (request !== sequence.current) return;
+      setWarnings(issues);
       setCandidates(list);
       const initSelected: Record<string, boolean> = {};
       list.forEach((c) => {
@@ -35,14 +43,18 @@ export function ScanModal({
         }
       });
       setSelected(initSelected);
+    } catch (e) {
+      if (request === sequence.current) { setError(String(e)); setCandidates([]); setSelected({}); }
     } finally {
-      setLoading(false);
+      if (request === sequence.current) setLoading(false);
     }
-  };
+  }, [onScan]);
 
   useEffect(() => {
-    void runScan();
-  }, []);
+    let active = true;
+    void Promise.resolve().then(() => { if (active) void runScan(); });
+    return () => { active = false; };
+  }, [runScan]);
 
   const addDir = async () => {
     const dir = await open({
@@ -139,12 +151,14 @@ export function ScanModal({
 
         {/* Candidates List */}
         <div className="mt-4 flex-1 space-y-2 overflow-y-auto pr-1">
+          {warnings.length > 0 && <p role="status" className="text-xs text-amber-300">部分来源未完成：{warnings.join('；')}</p>}
+          {error && <p role="alert" className="text-xs text-rose-300">{error}</p>}
           {loading ? (
             <div className="flex flex-col items-center justify-center py-14 text-slate-400">
               <Loader2 className="h-7 w-7 animate-spin text-indigo-400" />
               <p className="mt-2 text-xs">正在扫描开始菜单、应用商店和系统目录...</p>
             </div>
-          ) : candidates.length === 0 ? (
+          ) : error || (warnings.length > 0 && !candidates.length) ? null : candidates.length === 0 ? (
             <div className="py-12 text-center text-xs text-slate-400">
               未检测到内置特征库中的 Agent，你可以点击“添加目录”或使用“手动添加”。
             </div>

@@ -84,6 +84,17 @@ fn enumerate() -> Result<Vec<AppWindow>, String> {
     Ok(windows)
 }
 
+pub(crate) fn request_close(pids: &std::collections::HashSet<u32>) -> Result<(), String> {
+    for w in enumerate()? {
+        if w.regular && pids.contains(&w.pid) && owner_pid(w.handle) == w.pid {
+            unsafe {
+                PostMessageW(w.handle, WM_CLOSE, 0, 0);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn belongs(window: &AppWindow, status: &AgentStatus, terminal: Option<&str>) -> bool {
     match &window.terminal_title {
         // A Windows Terminal process can own other windows and unrelated tabs.

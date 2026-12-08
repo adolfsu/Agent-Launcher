@@ -27,5 +27,6 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml --lib prepared_release_
 
 - `npm run release:key` 初始化或校验签名配置，不覆盖现有密钥。仓库只保存 `src-tauri/update-public-key.hex`；签名私钥位于 `%LOCALAPPDATA%\AgentLauncher-Signing\release-key.dpapi`，由 Windows 当前账户保护。请保留原签名账户及其可恢复的系统备份。只复制这个加密文件到另一台电脑不能恢复密钥；不要用生成一把新钥匙代替恢复旧钥匙。
 - CNB 超时或取不到文件会切换到 GitHub；文件下载失败也可按同一个签名版本和哈希换源。签名或哈希不符时停止，不会用另一份内容替换本机 EXE。
-- 只在用户点「更新并重启」后下载和替换。EXE 所在目录必须可写。更新采用 Windows 文件替换 API；新版创建进程或交接失败时恢复旧文件。更新完成后继续使用原 EXE 名和原配置路径。临时文件无需用户部署。
+- 点击「更新并重启」后，启动器在原目录替换 EXE。新版托盘初始化、主界面读取配置后，监护进程才会删除旧版。新版在确认前退出时，监护进程会恢复原路径并重新启动旧版。若系统关机中断恢复，可在启动器目录双击 `AgentLauncher-previous-<编号>.exe`。
+- 损坏配置的备份 `config.json.corrupt.<时间>.dpapi.bak` 由原 Windows 账户加密。需要取回原始字节时，在该账户下使用 .NET `ProtectedData.Unprotect`，作用域选择 `CurrentUser`，附加熵传入 `null`。
 - 开机时只检查，不弹窗、不下载。要取消自动检查，请在设置中取消勾选并保存。手动检查会再次显示此前跳过的版本。

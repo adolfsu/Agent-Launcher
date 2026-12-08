@@ -119,8 +119,12 @@ pub struct ProxyConfig {
     pub proxy_server: String,
     #[serde(default)]
     pub mihomo_api_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub mihomo_secret: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub mihomo_secret_dpapi: Option<String>,
+    #[serde(default)]
+    pub has_mihomo_secret: bool,
 }
 
 impl Default for ProxyConfig {
@@ -130,6 +134,8 @@ impl Default for ProxyConfig {
             proxy_server: default_proxy_server(),
             mihomo_api_url: None,
             mihomo_secret: None,
+            mihomo_secret_dpapi: None,
+            has_mihomo_secret: false,
         }
     }
 }
@@ -147,6 +153,10 @@ pub struct ProxyStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LauncherConfig {
+    #[serde(default)]
+    pub scan_pending: bool,
+    #[serde(default)]
+    pub revision: u64,
     pub agents: Vec<AgentEntry>,
     pub scan_dirs: Vec<String>,
     pub recent_dirs: Vec<String>,
@@ -175,6 +185,8 @@ impl Default for LauncherConfig {
         }
         let user_profile = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\Users".to_string());
         Self {
+            revision: 0,
+            scan_pending: false,
             agents: Vec::new(),
             scan_dirs: default_dirs,
             recent_dirs: vec![user_profile],

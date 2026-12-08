@@ -23,6 +23,7 @@ pub struct LoadedConfig {
     pub first_run: bool,
     pub warning: Option<String>,
     pub backup_failed: bool,
+    pub deferred_save: bool,
 }
 
 fn backup_corrupt(path: &Path) -> io::Result<PathBuf> {
@@ -30,25 +31,79 @@ fn backup_corrupt(path: &Path) -> io::Result<PathBuf> {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let backup = path.with_file_name(format!("config.json.corrupt.{timestamp}.bak"));
-    let mut source = fs::File::open(path)?;
-    let mut temp = NamedTempFile::new_in(path.parent().unwrap())?;
-    io::copy(&mut source, temp.as_file_mut())?;
-    temp.as_file().sync_all()?;
-    temp.persist_noclobber(&backup)?;
+    let backup = path.with_file_name(format!("config.json.corrupt.{timestamp}.dpapi.bak"));
+    write_protected_backup(&backup, &fs::read(path)?)?;
     Ok(backup)
 }
 
-fn load_at(path: &Path) -> LoadedConfig {
+fn write_protected_backup(backup: &Path, bytes: &[u8]) -> io::Result<()> {
+    let encrypted = crate::credentials::transform(bytes, true)?;
+    let mut temp = NamedTempFile::new_in(backup.parent().unwrap())?;
+    temp.write_all(&encrypted)?;
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(backup)?;
+    Ok(())
+}
+
+fn migrate_backups(dir: &Path) -> io::Result<()> {
+    for file in fs::read_dir(dir)? {
+        let file = file?;
+        let name = file.file_name();
+        let Some(stamp) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix("config.json.corrupt."))
+            .and_then(|s| s.strip_suffix(".bak"))
+            .filter(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+        else {
+            continue;
+        };
+        if !file.file_type()?.is_file() {
+            continue;
+        }
+        let protected = dir.join(format!("config.json.corrupt.{stamp}.dpapi.bak"));
+        let raw = fs::read(file.path())?;
+        if !protected.exists() {
+            write_protected_backup(&protected, &raw)?;
+        }
+        if crate::credentials::transform(&fs::read(&protected)?, false)? == raw {
+            fs::remove_file(file.path())?;
+        } else {
+            return Err(io::Error::other("配置备份内容不同，已保留两份文件"));
+        }
+    }
+    Ok(())
+}
+
+fn load_at(path: &Path, defer_migration: bool) -> LoadedConfig {
     let mut loaded = LoadedConfig {
         config: LauncherConfig::default(),
         first_run: false,
         warning: None,
         backup_failed: false,
+        deferred_save: false,
     };
     let err = match fs::read(path) {
-        Ok(bytes) => match serde_json::from_slice(&bytes) {
-            Ok(config) => {
+        Ok(bytes) => match serde_json::from_slice::<LauncherConfig>(&bytes) {
+            Ok(mut config) => {
+                let proxy = &mut config.proxy_config;
+                proxy.has_mihomo_secret = proxy.mihomo_secret_dpapi.is_some();
+                if let Some(legacy) = proxy.mihomo_secret.take() {
+                    let migration = crate::credentials::protect(&legacy).and_then(|encrypted| {
+                        config.proxy_config.mihomo_secret_dpapi = Some(encrypted);
+                        config.proxy_config.has_mihomo_secret = true;
+                        if defer_migration {
+                            loaded.deferred_save = true;
+                            Ok(())
+                        } else {
+                            save_at(path, &config).map_err(|e| e.to_string())
+                        }
+                    });
+                    if let Err(e) = migration {
+                        loaded.warning =
+                            Some(format!("迁移 Mihomo 密钥失败，请检查配置后重启：{e}"));
+                        loaded.backup_failed = true;
+                    }
+                }
                 loaded.config = config;
                 return loaded;
             }
@@ -77,15 +132,34 @@ fn load_at(path: &Path) -> LoadedConfig {
     loaded
 }
 
-pub fn load_config_with_status() -> LoadedConfig {
-    load_at(&config_path())
+pub fn load_config_with_status(defer_migration: bool) -> LoadedConfig {
+    let path = config_path();
+    let mut loaded = load_at(&path, defer_migration);
+    if let Some(dir) = path.parent().filter(|dir| dir.is_dir()) {
+        if let Err(e) = migrate_backups(dir) {
+            let warning = loaded.warning.get_or_insert_with(String::new);
+            if !warning.is_empty() {
+                warning.push('\n');
+            }
+            warning.push_str(&format!("历史备份加密失败：{e}"));
+        }
+    }
+    loaded
 }
 
 fn save_at(path: &Path, cfg: &LauncherConfig) -> io::Result<()> {
+    let mut value = serde_json::to_value(cfg)?;
+    if let Some(secret) = &cfg.proxy_config.mihomo_secret_dpapi {
+        value["proxy_config"]["mihomo_secret_dpapi"] = secret.clone().into();
+    }
+    write_json(path, &value)
+}
+
+pub(crate) fn write_json(path: &Path, value: &impl serde::Serialize) -> io::Result<()> {
     let parent = path.parent().unwrap();
     fs::create_dir_all(parent)?;
     let mut file = NamedTempFile::new_in(parent)?;
-    serde_json::to_writer_pretty(file.as_file_mut(), cfg)?;
+    serde_json::to_writer_pretty(file.as_file_mut(), value)?;
     file.flush()?;
     file.as_file().sync_all()?;
     let temp = file.into_temp_path();
@@ -122,12 +196,12 @@ mod tests {
     fn atomic_save_replaces_complete_config_without_leftovers() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        assert!(load_at(&path).first_run);
+        assert!(load_at(&path, false).first_run);
         let mut cfg = LauncherConfig::default();
         save_at(&path, &cfg).unwrap();
         cfg.recent_dirs.push(r"C:\Projects\项目".into());
         save_at(&path, &cfg).unwrap();
-        let loaded = load_at(&path);
+        let loaded = load_at(&path, false);
         assert!(!loaded.first_run && loaded.warning.is_none());
         assert_eq!(
             serde_json::to_value(loaded.config).unwrap(),
@@ -156,7 +230,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         fs::write(&path, b"{broken").unwrap();
-        let loaded = load_at(&path);
+        let loaded = load_at(&path, false);
         assert!(!loaded.first_run && !loaded.backup_failed && loaded.config.agents.is_empty());
         let backup = fs::read_dir(dir.path())
             .unwrap()
@@ -172,7 +246,10 @@ mod tests {
         assert_eq!(backup.extension().unwrap(), "bak");
         assert!(loaded.warning.unwrap().contains(backup.to_str().unwrap()));
         assert_eq!(fs::read(path).unwrap(), b"{broken");
-        assert_eq!(fs::read(backup).unwrap(), b"{broken");
+        assert_eq!(
+            crate::credentials::transform(&fs::read(backup).unwrap(), false).unwrap(),
+            b"{broken"
+        );
     }
 
     #[test]
@@ -180,9 +257,47 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         fs::create_dir(&path).unwrap();
-        let loaded = load_at(&path);
+        let loaded = load_at(&path, false);
         assert!(!loaded.first_run && loaded.backup_failed);
         assert!(loaded.warning.unwrap().contains(path.to_str().unwrap()));
         assert!(path.is_dir());
+    }
+
+    #[test]
+    fn legacy_secret_migrates_atomically_and_ipc_only_reports_presence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut data = serde_json::to_value(LauncherConfig::default()).unwrap();
+        data["proxy_config"]["mihomo_secret"] = "test-credential".into();
+        write_json(&path, &data).unwrap();
+        let before = fs::read(&path).unwrap();
+        assert!(load_at(&path, true).deferred_save);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let result = load_at(&path, false);
+        assert!(result.warning.is_none());
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(!disk.contains("test-credential") && disk.contains("mihomo_secret_dpapi"));
+        let public = serde_json::to_value(&result.config).unwrap();
+        assert_eq!(public["proxy_config"]["has_mihomo_secret"], true);
+        assert!(public["proxy_config"].get("mihomo_secret_dpapi").is_none());
+        assert!(public["proxy_config"].get("mihomo_secret").is_none());
+        let config = load_at(&path, false).config.proxy_config;
+        let mut draft = config.clone();
+        assert_eq!(
+            crate::edited_proxy_config(draft.clone(), &config)
+                .unwrap()
+                .mihomo_secret_dpapi,
+            config.mihomo_secret_dpapi
+        );
+        draft.mihomo_secret = Some(String::new());
+        assert!(
+            !crate::edited_proxy_config(draft, &config)
+                .unwrap()
+                .has_mihomo_secret
+        );
+        assert_eq!(
+            crate::credentials::unprotect(config.mihomo_secret_dpapi.as_ref().unwrap()).unwrap(),
+            "test-credential"
+        );
     }
 }

@@ -1,12 +1,14 @@
 use crate::models::{ActivityState, AgentEntry, AgentKind, AgentStatus, LaunchMode, WindowState};
+use crate::registry::{is_claude_desktop_image, CLAUDE_DESKTOP_APPX, CODEX_DESKTOP_APPX};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
-use sysinfo::{Process, ProcessesToUpdate, System};
+use sysinfo::{Process, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{
     GetProcessIoCounters, OpenProcess, IO_COUNTERS, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -52,9 +54,13 @@ fn workbuddy_image(target: &Path, image: &Path) -> bool {
 }
 
 fn is_codex_desktop_image(path: &str) -> bool {
-    // Only the GUI image identifies the desktop app. The same package can contain CLI binaries.
-    (path.ends_with(r"\chatgpt.exe") && path.contains("codex"))
-        || (path.ends_with(r"\app\codex.exe") && path.contains(r"\openai.codex_"))
+    let mut parts = path.rsplit('\\');
+    matches!(parts.next(), Some("chatgpt.exe" | "codex.exe"))
+        && parts.next() == Some("app")
+        && parts
+            .next()
+            .is_some_and(|package| package.starts_with("openai.codex_"))
+        && parts.next() == Some("windowsapps")
 }
 
 fn desktop_owns_codex<'a>(ancestors: impl Iterator<Item = (&'a OsStr, Option<&'a Path>)>) -> bool {
@@ -105,6 +111,16 @@ fn matches_agent_process(agent: &AgentEntry, proc_name: &str, proc_exe: &str) ->
     let lower_proc_exe = normalized_executable(proc_exe);
     let lower_target = normalized_executable(&agent.executable_path);
 
+    if agent.launch_mode == LaunchMode::CliTerminal
+        && matches!(
+            lower_proc_name.as_str(),
+            "node.exe" | "powershell.exe" | "pwsh.exe" | "cmd.exe" | "python.exe" | "bun.exe"
+        )
+    {
+        // The same interpreter can run multiple unrelated tools. The session helper owns its child.
+        return false;
+    }
+
     // Desktop apps may bundle their own claude.exe / agy.exe. A configured native
     // CLI belongs to this entry only when its executable path matches. Never fall
     // back to the name when the path differs or cannot be read: stop uses these PIDs too.
@@ -116,15 +132,27 @@ fn matches_agent_process(agent: &AgentEntry, proc_name: &str, proc_exe: &str) ->
     }
 
     // Special handling for Claude Desktop vs Claude Code CLI (both named claude.exe)
-    if agent.signature_id.as_deref() == Some("claude-desktop") {
-        return lower_proc_name == "claude.exe" && lower_proc_exe.contains("anthropicclaude");
+    if agent.launch_mode == LaunchMode::Appx
+        && agent
+            .executable_path
+            .eq_ignore_ascii_case(CLAUDE_DESKTOP_APPX)
+    {
+        return lower_proc_name == "claude.exe" && is_claude_desktop_image(&lower_proc_exe);
     }
-    if agent.signature_id.as_deref() == Some("claude-code") {
-        return lower_proc_name == "claude.exe" && !lower_proc_exe.contains("anthropicclaude");
+    if agent.launch_mode == LaunchMode::CliTerminal
+        && agent.signature_id.as_deref() == Some("claude-code")
+    {
+        return lower_proc_name == "claude.exe"
+            && !lower_proc_exe.is_empty()
+            && !is_claude_desktop_image(&lower_proc_exe);
     }
 
     // Special handling for Codex Appx (executable_path is shell:AppsFolder\..., actual exe is WindowsApps\OpenAI.Codex...\ChatGPT.exe)
-    if agent.signature_id.as_deref() == Some("codex-desktop") {
+    if agent.launch_mode == LaunchMode::Appx
+        && agent
+            .executable_path
+            .eq_ignore_ascii_case(CODEX_DESKTOP_APPX)
+    {
         return is_codex_desktop_image(&lower_proc_exe);
     }
 
@@ -186,74 +214,173 @@ fn console_owners(sys: &System, child: &Process, owners: &mut Vec<u32>) {
     }
 }
 
+fn codex_version_path(path: &Path, root: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("codex.exe"))
+        && path.parent().is_some_and(|dir| {
+            dir.parent().is_some_and(|p| {
+                normalized_executable(&p.to_string_lossy())
+                    == normalized_executable(&root.to_string_lossy())
+            }) && dir
+                .file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|v| v.len() == 16 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
+}
+
+fn installed_codex_cli(agent: &AgentEntry) -> Option<PathBuf> {
+    if agent.signature_id.as_deref() != Some("codex-cli")
+        || agent.launch_mode != LaunchMode::CliTerminal
+    {
+        return None;
+    }
+    let target = Path::new(&agent.executable_path);
+    let root = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"OpenAI\Codex\bin");
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    replacement_codex_path(target, &root, std::env::split_paths(&path))
+}
+
+fn replacement_codex_path(
+    target: &Path,
+    root: &Path,
+    search: impl Iterator<Item = PathBuf>,
+) -> Option<PathBuf> {
+    if !codex_version_path(target, root) || target.is_file() {
+        return None;
+    }
+    search
+        .map(|dir| dir.join("codex.exe"))
+        .find(|p| codex_version_path(p, root) && p.is_file())
+        .or_else(|| {
+            std::fs::read_dir(root)
+                .ok()?
+                .flatten()
+                .map(|e| e.path().join("codex.exe"))
+                .filter(|p| codex_version_path(p, root) && p.is_file())
+                .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
+        })
+}
+
+pub(crate) fn refresh_codex_path(agent: &mut AgentEntry) {
+    if let Some(path) = installed_codex_cli(agent) {
+        agent.executable_path = path.to_string_lossy().into_owned();
+    }
+}
+
+pub(crate) fn cli_target_key(agent: &AgentEntry) -> String {
+    if agent.signature_id.as_deref() == Some("codex-cli")
+        && std::env::var_os("LOCALAPPDATA").is_some_and(|dir| {
+            codex_version_path(
+                Path::new(&agent.executable_path),
+                &PathBuf::from(dir).join(r"OpenAI\Codex\bin"),
+            )
+        })
+    {
+        "OpenAI.Codex/versioned-cli".to_owned()
+    } else {
+        normalized_executable(&agent.executable_path)
+    }
+}
+
+fn refresh(sys: &mut System) {
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+    let Ok(helper) = std::env::current_exe() else {
+        return;
+    };
+    let ids: Vec<_> = sys
+        .processes()
+        .iter()
+        .filter(|(_, p)| {
+            p.name()
+                .eq_ignore_ascii_case(helper.file_name().unwrap_or_default())
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&ids),
+        false,
+        ProcessRefreshKind::nothing().with_cmd(UpdateKind::OnlyIfNotSet),
+    );
+}
+
+fn status_for(sys: &System, agent: &AgentEntry) -> AgentStatus {
+    let mut matching = agent.clone();
+    if matching.launch_mode == LaunchMode::CliTerminal
+        || matching.launch_mode == LaunchMode::Executable
+    {
+        let path =
+            installed_codex_cli(agent).unwrap_or_else(|| PathBuf::from(&agent.executable_path));
+        if path.is_absolute() {
+            matching.executable_path = path
+                .canonicalize()
+                .unwrap_or(path)
+                .to_string_lossy()
+                .into_owned();
+        }
+    }
+    let mut pids = Vec::new();
+    let mut owners = Vec::new();
+    let mut memory_bytes = 0;
+    let mut sessions = HashSet::new();
+    if agent.launch_mode == LaunchMode::CliTerminal {
+        let key = crate::cli::session_key(agent);
+        if let Ok(helper) = std::env::current_exe() {
+            for p in sys.processes().values() {
+                if crate::cli::matches_session(p.cmd(), &key)
+                    && p.exe().is_some_and(|exe| {
+                        normalized_executable(&exe.to_string_lossy())
+                            == normalized_executable(&helper.to_string_lossy())
+                    })
+                {
+                    sessions.insert(p.pid());
+                }
+            }
+        }
+    }
+    for p in sys.processes().values() {
+        let exe = p.exe().unwrap_or(Path::new("")).to_string_lossy();
+        let parents = || process_ancestors(sys, p);
+        if !sessions.contains(&p.pid())
+            && (!matches_process_with_ancestors(
+                &matching,
+                &p.name().to_string_lossy(),
+                &exe,
+                parents().map(|p| (p.name(), p.exe())),
+            ) || (!sessions.is_empty() && parents().any(|p| sessions.contains(&p.pid()))))
+        {
+            continue;
+        }
+        pids.push(p.pid().as_u32());
+        if matches!(
+            agent.launch_mode,
+            LaunchMode::CliTerminal | LaunchMode::Command
+        ) {
+            console_owners(sys, p, &mut owners);
+        }
+        memory_bytes += p.memory();
+    }
+    AgentStatus {
+        id: agent.id.clone(),
+        running: !pids.is_empty(),
+        instance_count: if agent.launch_mode == LaunchMode::CliTerminal {
+            pids.len()
+        } else {
+            usize::from(!pids.is_empty())
+        },
+        pids,
+        console_owners: owners,
+        memory_mb: memory_bytes / (1024 * 1024),
+        window_state: WindowState::None,
+        activity: ActivityState::Idle,
+        cpu_percent: 0.0,
+        io_kbps: 0,
+    }
+}
+
 pub fn get_agent_statuses(agents: &[AgentEntry]) -> Vec<AgentStatus> {
     let mut sys = System::new();
-    sys.refresh_processes(ProcessesToUpdate::All, true);
-
-    agents
-        .iter()
-        .map(|agent| {
-            // Resolve configured executable symlinks once per refresh, not once per process.
-            let mut matching_agent = agent.clone();
-            if (matches!(
-                agent.launch_mode,
-                LaunchMode::CliTerminal | LaunchMode::Executable
-            ) || agent.kind == AgentKind::Router)
-                && Path::new(&agent.executable_path).is_absolute()
-                && agent.executable_path.to_lowercase().ends_with(".exe")
-            {
-                if let Ok(path) = std::fs::canonicalize(&agent.executable_path) {
-                    matching_agent.executable_path = path.to_string_lossy().into_owned();
-                }
-            }
-            let mut pids = Vec::new();
-            let mut owners = Vec::new();
-            let mut memory_bytes: u64 = 0;
-
-            for (pid, proc_info) in sys.processes() {
-                let proc_name = proc_info.name().to_string_lossy();
-                let proc_exe = proc_info
-                    .exe()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_default();
-
-                let ancestors = process_ancestors(&sys, proc_info).map(|p| (p.name(), p.exe()));
-                if matches_process_with_ancestors(&matching_agent, &proc_name, &proc_exe, ancestors)
-                {
-                    pids.push(pid.as_u32());
-                    if matches!(
-                        agent.launch_mode,
-                        LaunchMode::CliTerminal | LaunchMode::Command
-                    ) {
-                        console_owners(&sys, proc_info, &mut owners);
-                    }
-                    memory_bytes += proc_info.memory();
-                }
-            }
-
-            // For Electron/multi-process desktop apps, instance_count = 1 if running (or pids.len() for CLI)
-            let instance_count = if pids.is_empty() {
-                0
-            } else if matches!(agent.launch_mode, LaunchMode::CliTerminal) {
-                pids.len()
-            } else {
-                1
-            };
-
-            AgentStatus {
-                id: agent.id.clone(),
-                running: !pids.is_empty(),
-                pids,
-                console_owners: owners,
-                instance_count,
-                memory_mb: memory_bytes / (1024 * 1024),
-                window_state: WindowState::None,
-                activity: ActivityState::Idle,
-                cpu_percent: 0.0,
-                io_kbps: 0,
-            }
-        })
-        .collect()
+    refresh(&mut sys);
+    agents.iter().map(|agent| status_for(&sys, agent)).collect()
 }
 
 fn process_io_bytes(pid: u32) -> u64 {
@@ -350,7 +477,7 @@ impl Default for StatusMonitor {
 impl StatusMonitor {
     pub fn sample_statuses(&mut self, agents: &[AgentEntry]) -> Vec<AgentStatus> {
         let now = Instant::now();
-        self.sys.refresh_processes(ProcessesToUpdate::All, true);
+        refresh(&mut self.sys);
 
         // Build parent -> children map once per refresh so descendant lookup is O(V+E).
         let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -372,58 +499,9 @@ impl StatusMonitor {
         agents
             .iter()
             .map(|agent| {
-                let mut matching_agent = agent.clone();
-                if (matches!(
-                    agent.launch_mode,
-                    LaunchMode::CliTerminal | LaunchMode::Executable
-                ) || agent.kind == AgentKind::Router)
-                    && Path::new(&agent.executable_path).is_absolute()
-                    && agent.executable_path.to_lowercase().ends_with(".exe")
-                {
-                    if let Ok(path) = std::fs::canonicalize(&agent.executable_path) {
-                        matching_agent.executable_path = path.to_string_lossy().into_owned();
-                    }
-                }
-
-                let mut pids = Vec::new();
-                let mut owners = Vec::new();
-                let mut memory_bytes: u64 = 0;
-
-                for (pid, proc_info) in self.sys.processes() {
-                    let proc_name = proc_info.name().to_string_lossy();
-                    let proc_exe = proc_info
-                        .exe()
-                        .map(|p| p.to_string_lossy().to_string())
-                        .unwrap_or_default();
-
-                    let ancestors =
-                        process_ancestors(&self.sys, proc_info).map(|p| (p.name(), p.exe()));
-                    if matches_process_with_ancestors(
-                        &matching_agent,
-                        &proc_name,
-                        &proc_exe,
-                        ancestors,
-                    ) {
-                        pids.push(pid.as_u32());
-                        if matches!(
-                            agent.launch_mode,
-                            LaunchMode::CliTerminal | LaunchMode::Command
-                        ) {
-                            console_owners(&self.sys, proc_info, &mut owners);
-                        }
-                        memory_bytes += proc_info.memory();
-                    }
-                }
-
-                let running = !pids.is_empty();
-                let instance_count = if pids.is_empty() {
-                    0
-                } else if matches!(agent.launch_mode, LaunchMode::CliTerminal) {
-                    pids.len()
-                } else {
-                    1
-                };
-
+                let mut status = status_for(&self.sys, agent);
+                let pids = &status.pids;
+                let running = status.running;
                 let (activity, cpu_percent, io_kbps) = if !running {
                     self.history.remove(&agent.id);
                     (ActivityState::Idle, 0.0, 0)
@@ -476,18 +554,10 @@ impl StatusMonitor {
                     ((state), (cpu_sum * 10.0).round() / 10.0, io_kbps)
                 };
 
-                AgentStatus {
-                    id: agent.id.clone(),
-                    running,
-                    pids,
-                    console_owners: owners,
-                    instance_count,
-                    memory_mb: memory_bytes / (1024 * 1024),
-                    window_state: WindowState::None,
-                    activity,
-                    cpu_percent,
-                    io_kbps,
-                }
+                status.activity = activity;
+                status.cpu_percent = cpu_percent;
+                status.io_kbps = io_kbps;
+                status
             })
             .collect()
     }
@@ -735,11 +805,7 @@ mod tests {
 
     #[test]
     fn codex_desktop_does_not_claim_a_terminal_cli_inside_the_store_package() {
-        let mut desktop = native_cli(
-            "codex-desktop",
-            r"shell:AppsFolder\OpenAI.Codex!App",
-            "ChatGPT.exe",
-        );
+        let mut desktop = native_cli("codex-desktop", CODEX_DESKTOP_APPX, "ChatGPT.exe");
         desktop.kind = AgentKind::Desktop;
         desktop.launch_mode = LaunchMode::Appx;
         assert!(matches_agent_process(
@@ -776,6 +842,29 @@ mod tests {
     }
 
     #[test]
+    fn claude_store_desktop_and_cli_claim_distinct_processes() {
+        let cli = native_cli("claude-code", "claude.cmd", "claude.exe");
+        let mut desktop = native_cli("claude-desktop", CLAUDE_DESKTOP_APPX, "claude.exe");
+        desktop.kind = AgentKind::Desktop;
+        desktop.launch_mode = LaunchMode::Appx;
+        let image = r"\\?\C:\Program Files\WindowsApps\Claude_18.35363.2.0_x64__pzs8sxrjxfjjc\app\Claude.exe";
+        let cli_image = r"D:\Tools\ClaudeCode\claude.exe";
+        assert!(!matches_agent_process(&cli, "Claude.exe", image));
+        assert!(matches_agent_process(&cli, "claude.exe", cli_image));
+        for signature in [Some("claude-desktop".to_string()), None] {
+            desktop.signature_id = signature;
+            assert!(matches_agent_process(&desktop, "Claude.exe", image));
+            assert!(!matches_agent_process(&desktop, "claude.exe", cli_image));
+            assert!(!matches_agent_process(&desktop, "claude.exe", ""));
+            assert!(!matches_agent_process(
+                &desktop,
+                "claude.exe",
+                r"C:\WindowsApps\Claude_18_x64__pzs8sxrjxfjjc\app\resources\claude.exe"
+            ));
+        }
+    }
+
+    #[test]
     fn activity_history_debounces_busy_and_idle_transitions() {
         let mut h = ActivityHistory::default();
         assert_eq!(h.update(true), ActivityState::Idle);
@@ -786,6 +875,93 @@ mod tests {
         // Two consecutive idle samples return to Idle
         assert_eq!(h.update(false), ActivityState::Busy);
         assert_eq!(h.update(false), ActivityState::Idle);
+    }
+
+    #[test]
+    fn restart_preflight_and_shutdown_preserve_independent_new_processes() {
+        let temp = tempfile::tempdir().unwrap();
+        let exe = temp.path().join("独立测试程序.exe");
+        let ping =
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\ping.exe");
+        std::fs::copy(ping, &exe).unwrap();
+        let mut agent = native_cli("fixture", exe.to_str().unwrap(), "独立测试程序.exe");
+        agent.kind = AgentKind::Custom;
+        agent.launch_mode = LaunchMode::Executable;
+        agent.args = "-n 25 127.0.0.1".into();
+        let launch = || {
+            Command::new(&exe)
+                .args(["-n", "25", "127.0.0.1"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let mut original = launch();
+        let missing = temp.path().join("moved").to_str().unwrap().to_owned();
+        assert!(restart_agent(&agent, Some(missing.clone())).is_err());
+        agent.args.push('"');
+        assert!(restart_agent(&agent, None).is_err());
+        assert!(original.try_wait().unwrap().is_none());
+        let targets = capture_targets(&agent).unwrap();
+        assert!(targets.iter().any(|p| p.pid == original.id()));
+        let mut independent = launch();
+        stop_targets(&targets, false).unwrap();
+        assert!(original.try_wait().unwrap().is_some());
+        assert!(independent.try_wait().unwrap().is_none());
+        agent.args.pop();
+        agent.working_dir = Some(missing);
+        restart_agent(&agent, None).unwrap();
+        assert!(independent.try_wait().unwrap().is_some());
+        let restarted = capture_targets(&agent).unwrap();
+        assert_eq!(restarted.len(), 1);
+        assert_ne!(restarted[0].pid, independent.id());
+        stop_targets(&restarted, true).unwrap();
+    }
+
+    #[test]
+    fn legacy_retargeted_codex_card_only_owns_its_new_executable() {
+        let mut entry = native_cli("codex-desktop", r"D:\Other\Editor.exe", "ChatGPT.exe");
+        entry.kind = AgentKind::Desktop;
+        entry.launch_mode = LaunchMode::Executable;
+        crate::registry::repair_identity(&mut entry);
+        assert!(entry.signature_id.is_none() && entry.process_names.is_empty());
+        assert!(!matches_agent_process(
+            &entry,
+            "ChatGPT.exe",
+            r"C:\WindowsApps\OpenAI.Codex_123\app\ChatGPT.exe"
+        ));
+        assert!(matches_agent_process(
+            &entry,
+            "Editor.exe",
+            &entry.executable_path
+        ));
+    }
+
+    #[test]
+    fn missing_codex_version_resolves_within_the_same_installation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("bin");
+        let old = root.join(r"0000000000000000\codex.exe");
+        let current = root.join(r"1111111111111111\codex.exe");
+        let unrelated = dir.path().join("codex.exe");
+        std::fs::create_dir_all(current.parent().unwrap()).unwrap();
+        for path in [&current, &unrelated] {
+            std::fs::write(path, []).unwrap();
+        }
+        let search = || [dir.path().to_owned(), current.parent().unwrap().to_owned()].into_iter();
+        assert_eq!(
+            replacement_codex_path(&old, &root, search()),
+            Some(current.clone())
+        );
+        assert_eq!(
+            replacement_codex_path(&old, &root, std::iter::empty()),
+            Some(current.clone())
+        );
+        assert_eq!(replacement_codex_path(&current, &root, search()), None);
+        assert_eq!(
+            replacement_codex_path(&dir.path().join(r"custom\codex.exe"), &root, search()),
+            None
+        );
     }
 }
 
@@ -859,168 +1035,364 @@ pub(crate) fn parse_windows_args(input: &str) -> Result<Vec<String>, String> {
     Ok(args)
 }
 
-pub fn start_agent(agent: &AgentEntry, override_dir: Option<String>) -> Result<(), String> {
-    let work_dir = working_directory(override_dir.as_deref(), agent.working_dir.as_deref())?;
-
-    match agent.launch_mode {
-        LaunchMode::Appx => {
-            Command::new("explorer.exe")
-                .arg(&agent.executable_path)
-                .spawn()
-                .map_err(|e| format!("启动商店应用失败: {}", e))?;
-        }
-        LaunchMode::Executable => {
-            let mut cmd = Command::new(&agent.executable_path);
-            cmd.args(parse_windows_args(&agent.args)?);
-            if let Some(dir) = work_dir {
-                cmd.current_dir(dir);
+pub(crate) fn resolve_program(
+    program: &str,
+    dir: Option<&Path>,
+    scripts: bool,
+) -> Result<PathBuf, String> {
+    let path = Path::new(program);
+    let dirs: Vec<PathBuf> = if path.is_absolute() {
+        vec![PathBuf::new()]
+    } else if path.components().count() > 1 {
+        vec![dir.unwrap_or(Path::new(".")).to_owned()]
+    } else {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .filter(|p| p.is_absolute())
+            .collect()
+    };
+    let extensions: &[&str] = if scripts {
+        &["exe", "cmd", "bat", "ps1", "com"]
+    } else {
+        &["exe", "com"]
+    };
+    for base in dirs {
+        let file = base.join(path);
+        if let Some(ext) = path.extension() {
+            if extensions.iter().any(|e| ext.eq_ignore_ascii_case(e)) && file.is_file() {
+                return Ok(file);
             }
-            cmd.creation_flags(DETACHED_PROCESS)
-                .spawn()
-                .map_err(|e| format!("启动程序失败 ({}): {}", agent.executable_path, e))?;
-        }
-        LaunchMode::CliTerminal => {
-            let dir = work_dir.unwrap_or_else(|| {
-                std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".to_string())
-            });
-            let escaped_exe = agent.executable_path.replace('\'', "''");
-            let extra_args = if agent.args.trim().is_empty() {
-                String::new()
-            } else {
-                format!(" {}", agent.args.trim())
-            };
-            let ps_command = format!("& '{}'{}", escaped_exe, extra_args);
-            let title = crate::windows::terminal_title(agent);
-
-            // Check if Windows Terminal (wt.exe) is available
-            let has_wt = Command::new("where.exe")
-                .arg("wt.exe")
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-
-            if has_wt {
-                Command::new("wt.exe")
-                    .args([
-                        "-w",
-                        "new",
-                        "new-tab",
-                        "--title",
-                        &title,
-                        "--suppressApplicationTitle",
-                        "-d",
-                        &dir,
-                        "powershell.exe",
-                        "-NoExit",
-                        "-Command",
-                        &ps_command,
-                    ])
-                    .spawn()
-                    .map_err(|e| format!("在 Windows Terminal 中启动 CLI 失败: {}", e))?;
-            } else {
-                let command = format!(
-                    "$Host.UI.RawUI.WindowTitle = '{}'; {}",
-                    title.replace('\'', "''"),
-                    ps_command
-                );
-                Command::new("conhost.exe")
-                    .args(["powershell.exe", "-NoExit", "-Command", &command])
-                    .current_dir(&dir)
-                    .spawn()
-                    .map_err(|e| format!("在 PowerShell 中启动 CLI 失败: {}", e))?;
+        } else {
+            for ext in extensions {
+                let candidate = file.with_extension(ext);
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
             }
-        }
-        LaunchMode::Command => {
-            let mut cmd = Command::new("cmd.exe");
-            let full_cmd = if agent.args.trim().is_empty() {
-                agent.executable_path.clone()
-            } else {
-                format!("{} {}", agent.executable_path, agent.args)
-            };
-            cmd.args(["/C", "start", "", "cmd.exe", "/K", &full_cmd]);
-            if let Some(dir) = work_dir {
-                cmd.current_dir(dir);
-            }
-            cmd.creation_flags(CREATE_NO_WINDOW)
-                .spawn()
-                .map_err(|e| format!("执行命令失败: {}", e))?;
         }
     }
+    Err(format!(
+        "找不到可启动的程序：{program}。请检查条目路径或重新扫描。"
+    ))
+}
 
+enum LaunchPlan {
+    Program(Command),
+    Terminal(crate::cli::TerminalLaunch),
+    Store(crate::store_app::StoreApp, String),
+}
+
+fn check_executable(path: &Path) -> Result<(), String> {
+    use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
+    use windows_sys::Win32::Storage::FileSystem::{GetBinaryTypeW, FILE_ATTRIBUTE_REPARSE_POINT};
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        && path
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+    {
+        let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut kind = 0;
+        if unsafe { GetBinaryTypeW(name.as_ptr(), &mut kind) } == 0 {
+            return Err(format!(
+                "该文件无法作为 Windows 程序启动：{}（{}）",
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
     Ok(())
 }
 
-fn run_taskkill(pids: &[u32], force: bool) {
-    for pid in pids {
-        let mut args = Vec::new();
-        if force {
-            args.push("/F");
+impl LaunchPlan {
+    fn prepare(agent: &AgentEntry, override_dir: Option<&str>) -> Result<Self, String> {
+        let dir = working_directory(override_dir, agent.working_dir.as_deref())?.map(PathBuf::from);
+        let path = agent.executable_path.trim();
+        if path.is_empty() || path.contains('\0') {
+            return Err("启动目标无效".into());
         }
-        args.push("/T");
-        args.push("/PID");
-        let pid_str = pid.to_string();
-        args.push(&pid_str);
+        if agent.launch_mode == LaunchMode::Appx {
+            parse_windows_args(&agent.args)?;
+            return Ok(Self::Store(
+                crate::store_app::StoreApp::prepare(path)?,
+                agent.args.clone(),
+            ));
+        }
+        let mut cmd = match agent.launch_mode {
+            LaunchMode::Executable | LaunchMode::CliTerminal => {
+                let cli = agent.launch_mode == LaunchMode::CliTerminal;
+                let args = parse_windows_args(&agent.args)?;
+                let program = match installed_codex_cli(agent) {
+                    Some(p) => p,
+                    None => resolve_program(path, dir.as_deref(), cli)?,
+                };
+                check_executable(&program)?;
+                if cli {
+                    return crate::cli::terminal_command(
+                        agent,
+                        program,
+                        args,
+                        dir.as_deref().unwrap_or(Path::new(".")),
+                    )
+                    .map(Self::Terminal);
+                } else {
+                    let mut cmd = Command::new(program);
+                    cmd.args(args).creation_flags(DETACHED_PROCESS);
+                    cmd
+                }
+            }
+            LaunchMode::Command => {
+                // This explicit mode is a user-authored shell command, unlike CLI arguments.
+                let mut cmd = Command::new(resolve_program("cmd.exe", None, false)?);
+                if agent.args.contains('\0') {
+                    return Err("启动参数中不能包含空字符".into());
+                }
+                cmd.args([
+                    "/C",
+                    "start",
+                    "",
+                    "cmd.exe",
+                    "/K",
+                    &format!("{path} {}", agent.args),
+                ])
+                .creation_flags(CREATE_NO_WINDOW);
+                cmd
+            }
+            LaunchMode::Appx => unreachable!(),
+        };
+        if let Some(dir) = dir {
+            cmd.current_dir(dir);
+        }
+        Ok(Self::Program(cmd))
+    }
 
-        let _ = Command::new("taskkill.exe")
-            .args(&args)
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
+    fn launch(&mut self, restarting: bool) -> Result<(), String> {
+        match self {
+            Self::Terminal(terminal) => return terminal.launch(),
+            Self::Program(cmd) => {
+                cmd.spawn().map_err(|e| {
+                    format!("启动 {} 失败：{e}", cmd.get_program().to_string_lossy())
+                })?;
+            }
+            Self::Store(app, args) => {
+                for attempt in 0..=usize::from(restarting) {
+                    let pid = match app.activate(args) {
+                        Err(_) if restarting && attempt == 0 => {
+                            thread::sleep(Duration::from_millis(350));
+                            continue;
+                        }
+                        result => result?,
+                    };
+                    if !restarting {
+                        break;
+                    }
+                    match ProcessTarget::open(pid) {
+                        Ok(process)
+                            if unsafe {
+                                windows_sys::Win32::System::Threading::WaitForSingleObject(
+                                    process.handle.as_raw_handle(),
+                                    600,
+                                )
+                            } == windows_sys::Win32::Foundation::WAIT_TIMEOUT =>
+                        {
+                            return Ok(())
+                        }
+                        Err(e) if e.raw_os_error() != Some(87) => {
+                            return Err(format!(
+                                "Windows 已激活应用，但无法确认进程 {pid} 的状态：{e}"
+                            ))
+                        }
+                        _ => (),
+                    }
+                    if attempt == 1 {
+                        return Err("Windows 已接收商店应用启动请求，但应用进程随即退出".into());
+                    }
+                    thread::sleep(Duration::from_millis(300));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
-pub fn stop_agent(agent: &AgentEntry, force: bool) -> Result<(), String> {
-    let statuses = get_agent_statuses(std::slice::from_ref(agent));
-    let Some(status) = statuses.first() else {
-        return Ok(());
-    };
+pub fn start_agent(agent: &AgentEntry, override_dir: Option<String>) -> Result<(), String> {
+    LaunchPlan::prepare(agent, override_dir.as_deref())?.launch(false)
+}
 
-    if status.pids.is_empty() {
-        return Ok(());
+struct ProcessTarget {
+    pid: u32,
+    handle: OwnedHandle,
+    created: u64,
+}
+impl ProcessTarget {
+    fn open(pid: u32) -> std::io::Result<Self> {
+        use windows_sys::Win32::{
+            Foundation::FILETIME,
+            System::Threading::{GetProcessTimes, PROCESS_SYNCHRONIZE},
+        };
+        let raw = unsafe {
+            OpenProcess(
+                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            )
+        };
+        if raw.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let mut times = [FILETIME::default(); 4];
+        if unsafe {
+            GetProcessTimes(
+                raw,
+                &mut times[0],
+                &mut times[1],
+                &mut times[2],
+                &mut times[3],
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let created = ((times[0].dwHighDateTime as u64) << 32) | times[0].dwLowDateTime as u64;
+        Ok(Self {
+            pid,
+            handle,
+            created,
+        })
     }
-
-    if !force {
-        // First try graceful close
-        run_taskkill(&status.pids, false);
-
-        // Wait up to 1.2s for processes to exit gracefully
-        for _ in 0..6 {
-            thread::sleep(Duration::from_millis(200));
-            let check = get_agent_statuses(std::slice::from_ref(agent));
-            if check.first().map(|s| !s.running).unwrap_or(true) {
+    fn alive(&self) -> bool {
+        unsafe {
+            windows_sys::Win32::System::Threading::WaitForSingleObject(
+                self.handle.as_raw_handle(),
+                0,
+            ) == windows_sys::Win32::Foundation::WAIT_TIMEOUT
+        }
+    }
+    fn terminate(&self) -> Result<(), String> {
+        use windows_sys::Win32::System::Threading::{TerminateProcess, PROCESS_TERMINATE};
+        if !self.alive() {
+            return Ok(());
+        }
+        // Holding the original process object pins the PID until this operation completes.
+        let raw = unsafe { OpenProcess(PROCESS_TERMINATE, 0, self.pid) };
+        if !raw.is_null() {
+            let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+            if unsafe { TerminateProcess(handle.as_raw_handle(), 1) } != 0 {
                 return Ok(());
             }
         }
+        let err = std::io::Error::last_os_error();
+        if self.alive() {
+            Err(format!("无法结束进程 {}：{err}", self.pid))
+        } else {
+            Ok(())
+        }
     }
+}
 
-    // Fallback (or direct force): kill remaining process tree forcefully
-    let remaining = get_agent_statuses(std::slice::from_ref(agent))
-        .first()
-        .map(|s| s.pids.clone())
+fn stop_targets(targets: &[ProcessTarget], force: bool) -> Result<(), String> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let wait = |limit| {
+        let start = Instant::now();
+        while targets.iter().any(ProcessTarget::alive) {
+            if start.elapsed() >= limit {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        true
+    };
+    if !force {
+        crate::windows::request_close(
+            &targets
+                .iter()
+                .filter(|p| p.alive())
+                .map(|p| p.pid)
+                .collect(),
+        )?;
+        if wait(Duration::from_millis(1200)) {
+            return Ok(());
+        }
+    }
+    for p in targets {
+        p.terminate()?;
+    }
+    if wait(Duration::from_secs(4)) {
+        Ok(())
+    } else {
+        Err("目标进程未能及时退出".into())
+    }
+}
+
+fn capture_targets(agent: &AgentEntry) -> Result<Vec<ProcessTarget>, String> {
+    let cutoff = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+        / 100
+        + 116444736000000000;
+    let mut sys = System::new();
+    refresh(&mut sys);
+    let roots: HashSet<_> = status_for(&sys, agent).pids.into_iter().collect();
+    let protected = sys
+        .process(sysinfo::Pid::from_u32(std::process::id()))
+        .map(|p| {
+            process_ancestors(&sys, p)
+                .map(|p| p.pid())
+                .collect::<HashSet<_>>()
+        })
         .unwrap_or_default();
-    if !remaining.is_empty() {
-        run_taskkill(&remaining, true);
-        thread::sleep(Duration::from_millis(250));
+    let mut targets = Vec::new();
+    for p in sys.processes().values() {
+        let pid = p.pid().as_u32();
+        // A launcher or terminal opened by a managed app can outlive its parent.
+        // Never take our own process tree, or an unrelated interactive terminal, down with it.
+        if pid == std::process::id() || (!roots.contains(&pid) && protected.contains(&p.pid())) {
+            continue;
+        }
+        if !roots.contains(&pid) {
+            let codex_server = agent.launch_mode == LaunchMode::Appx
+                && agent
+                    .executable_path
+                    .eq_ignore_ascii_case(CODEX_DESKTOP_APPX)
+                && p.name().eq_ignore_ascii_case("codex.exe")
+                && desktop_owns_codex(process_ancestors(&sys, p).map(|a| (a.name(), a.exe())));
+            // Desktop's own app-server can live outside the package. A standalone terminal
+            // breaks ownership even when it launches the same copy of codex.exe.
+            if (agent.launch_mode != LaunchMode::CliTerminal && !codex_server)
+                || !process_ancestors(&sys, p)
+                    .take_while(|a| a.pid().as_u32() != std::process::id())
+                    .any(|a| roots.contains(&a.pid().as_u32()))
+            {
+                continue;
+            }
+        }
+        match ProcessTarget::open(pid) {
+            Ok(target)
+                if (target.created as u128) <= cutoff
+                    && target.created / 10_000_000 == p.start_time() + 11644473600 =>
+            {
+                targets.push(target)
+            }
+            Ok(_) => (),
+            Err(e) if e.raw_os_error() == Some(87) => (), // Already exited.
+            Err(e) => return Err(format!("无法核对 {} 的进程 {pid}：{e}", agent.name)),
+        }
     }
+    Ok(targets)
+}
 
-    let still_alive = get_agent_statuses(std::slice::from_ref(agent))
-        .first()
-        .map(|s| s.running)
-        .unwrap_or(false);
-    if still_alive {
-        return Err(format!(
-            "无法关闭 {}（部分进程可能正在运行于更高权限）",
-            agent.name
-        ));
-    }
-
-    Ok(())
+pub fn stop_agent(agent: &AgentEntry, force: bool) -> Result<(), String> {
+    stop_targets(&capture_targets(agent)?, force)
 }
 
 pub fn restart_agent(agent: &AgentEntry, override_dir: Option<String>) -> Result<(), String> {
+    let mut plan = LaunchPlan::prepare(agent, override_dir.as_deref())?;
     stop_agent(agent, false)?;
-    thread::sleep(Duration::from_millis(300));
-    start_agent(agent, override_dir)
+    plan.launch(true)
 }
 
 pub fn open_in_explorer(path: &str) -> Result<(), String> {

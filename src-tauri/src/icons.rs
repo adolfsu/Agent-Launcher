@@ -232,7 +232,7 @@ fn data_url(png: &[u8]) -> String {
     url
 }
 
-fn appx_identity(path: &str) -> Option<(&str, &str)> {
+pub(crate) fn appx_identity(path: &str) -> Option<(&str, &str)> {
     const PREFIX: &str = "shell:AppsFolder\\";
     if !path.get(..PREFIX.len())?.eq_ignore_ascii_case(PREFIX) {
         return None;

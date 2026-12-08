@@ -455,19 +455,13 @@ impl Controller {
                 .ok_or("未找到运行配置中的 Mihomo 控制接口，请在设置中指定地址")?
         };
         let same_target = Some(&transport) == pipe.as_ref() || Some(&transport) == http.as_ref();
-        let secret = cfg
-            .mihomo_secret
+        let manual_secret = cfg
+            .mihomo_secret_dpapi
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                if same_target {
-                    detected.secret.clone()
-                } else {
-                    None
-                }
-            });
+            .map(crate::credentials::unprotect)
+            .transpose()?;
+        let secret =
+            manual_secret.or_else(|| same_target.then(|| detected.secret.clone()).flatten());
         Ok(Self { transport, secret })
     }
 
@@ -496,7 +490,7 @@ impl Controller {
 }
 
 async fn query_mihomo_mode(controller: &Controller) -> Option<String> {
-    let resp = controller
+    let mut resp = controller
         .request(reqwest::Method::GET)
         .ok()?
         .send()
@@ -507,11 +501,24 @@ async fn query_mihomo_mode(controller: &Controller) -> Option<String> {
     if !resp.status().is_success() {
         return None;
     }
-    let body = resp.text().await.ok()?;
-    let json: serde_json::Value = serde_json::from_str(&body).ok()?;
-    json.get("mode")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_lowercase())
+    const LIMIT: usize = 256 * 1024;
+    if resp.content_length().is_some_and(|n| n > LIMIT as u64) {
+        return None;
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if chunk.len() > LIMIT - body.len() {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    #[derive(serde::Deserialize)]
+    struct ConfigMode {
+        mode: String,
+    }
+    serde_json::from_slice::<ConfigMode>(&body)
+        .ok()
+        .map(|v| v.mode.to_lowercase())
 }
 
 pub async fn set_mihomo_mode(proxy_cfg: &ProxyConfig, mode: &str) -> Result<String, String> {
@@ -587,9 +594,12 @@ pub async fn toggle_system_proxy(
     enable: bool,
 ) -> Result<ProxyStatus, String> {
     if enable {
+        let before = read_system_proxy()?;
+        let lease = ProxyLease::load()?;
         let server = effective_proxy_server(proxy_cfg, &detect_clash_verge());
         let targets = proxy_targets(&server)?;
-        if let Some(vpn_agent) = resolve_vpn_agent(agents, proxy_cfg) {
+        let vpn = resolve_vpn_agent(agents, proxy_cfg);
+        if let Some(vpn_agent) = vpn {
             let running = process::get_agent_statuses(std::slice::from_ref(vpn_agent))
                 .first()
                 .map(|s| s.running)
@@ -599,14 +609,121 @@ pub async fn toggle_system_proxy(
             }
         }
         enable_when_ready(&targets, Duration::from_secs(8), || {
-            set_system_proxy(true, Some(&server))
+            let current = read_system_proxy()?;
+            if current != before && !(current.0 && current.1.eq_ignore_ascii_case(&server)) {
+                return Err("等待端口期间系统代理已改变，请重新确认".into());
+            }
+            if let Some(agent) = vpn {
+                let owned = lease.as_ref().filter(|l| l.owns(&before));
+                if owned.is_some() || !before.0 || !before.1.eq_ignore_ascii_case(&server) {
+                    let next = ProxyLease {
+                        agent_id: agent.id.clone(),
+                        server: server.clone(),
+                        previous: owned.map(|l| &l.previous).unwrap_or(&before).clone(),
+                    };
+                    crate::storage::write_json(&ProxyLease::path(), &next)
+                        .map_err(|e| format!("保存系统代理还原信息失败：{e}"))?;
+                }
+            }
+            if let Err(e) = set_system_proxy(true, Some(&server)) {
+                if let Some(old) = lease {
+                    crate::storage::write_json(&ProxyLease::path(), &old)
+                        .map_err(|err| format!("{e}；恢复代理记录失败：{err}"))?;
+                } else {
+                    ProxyLease::clear()?;
+                }
+                return Err(e);
+            }
+            Ok(())
         })
         .await?;
     } else {
         set_system_proxy(false, None)?;
+        ProxyLease::clear()?;
     }
 
     get_proxy_status(agents, proxy_cfg).await
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct ProxyLease {
+    agent_id: String,
+    server: String,
+    previous: (bool, String),
+}
+
+impl ProxyLease {
+    fn path() -> PathBuf {
+        crate::storage::config_path().with_file_name("managed-proxy.json")
+    }
+    fn load() -> Result<Option<Self>, String> {
+        match std::fs::read(Self::path()) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|e| format!("系统代理还原记录损坏：{e}")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("读取系统代理还原记录失败：{e}")),
+        }
+    }
+    fn clear() -> Result<(), String> {
+        match std::fs::remove_file(Self::path()) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
+        }
+    }
+    fn owns(&self, current: &(bool, String)) -> bool {
+        current.0 && current.1.eq_ignore_ascii_case(&self.server)
+    }
+    fn restore_if_owned(
+        &self,
+        current: &(bool, String),
+        apply: impl FnOnce(bool, &str) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if self.owns(current) {
+            apply(self.previous.0, &self.previous.1)?;
+        }
+        Ok(())
+    }
+    pub fn for_agent(id: &str) -> Result<Option<Self>, String> {
+        Ok(Self::load()?.filter(|lease| lease.agent_id == id))
+    }
+
+    pub fn before_stop(
+        id: &str,
+        agents: &[AgentEntry],
+        cfg: &ProxyConfig,
+    ) -> Result<Option<Self>, String> {
+        if let Some(lease) = Self::for_agent(id)? {
+            return Ok(Some(lease));
+        }
+        if resolve_vpn_agent(agents, cfg).is_some_and(|a| a.id == id) {
+            let current = read_system_proxy()?;
+            if current.0
+                && current
+                    .1
+                    .eq_ignore_ascii_case(&effective_proxy_server(cfg, &detect_clash_verge()))
+            {
+                return Err("系统代理仍在使用此客户端。请先关闭系统代理，再停止客户端。".into());
+            }
+        }
+        Ok(None)
+    }
+    pub fn restore(self) -> Result<(), String> {
+        self.restore_if_owned(&read_system_proxy()?, |enabled, server| {
+            set_system_proxy(enabled, Some(server))
+        })?;
+        Self::clear()
+    }
+}
+
+pub(crate) fn validate_settings(cfg: &ProxyConfig) -> Result<(), String> {
+    proxy_targets(&cfg.proxy_server)?;
+    if let Some(addr) = &cfg.mihomo_api_url {
+        if local_pipe(addr).is_none() && normalize_controller_url(addr).is_none() {
+            return Err("Mihomo 控制接口地址无效".into());
+        }
+    }
+    Ok(())
 }
 
 // Windows accepts a single host:port or a semicolon-separated per-protocol list.
@@ -697,6 +814,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn owned_proxy_restores_only_while_its_address_is_active() {
+        let lease = ProxyLease {
+            agent_id: "test".into(),
+            server: "localhost:9000".into(),
+            previous: (true, "localhost:8000".into()),
+        };
+        for (enabled, server, restore) in [
+            (true, "LOCALHOST:9000", true),
+            (false, "localhost:9000", false),
+            (true, "localhost:1234", false),
+        ] {
+            let mut restored = None;
+            lease
+                .restore_if_owned(&(enabled, server.into()), |on, address| {
+                    restored = Some((on, address.to_owned()));
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(restored, restore.then(|| lease.previous.clone()));
+        }
+    }
+
+    #[test]
+    fn polling_recovers_after_malformed_and_oversized_chunked_responses() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = normalize_controller_url(&listener.local_addr().unwrap().to_string()).unwrap();
+        let server = std::thread::spawn(move || {
+            for body in [
+                b"{}?".to_vec(),
+                vec![b' '; 256 * 1024 + 1],
+                br#"{"mode":"Rule"}"#.to_vec(),
+            ] {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut request = [0; 1024];
+                conn.read(&mut request).unwrap();
+                write!(conn, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n", body.len()).unwrap();
+                conn.write_all(&body).unwrap();
+                let _ = conn.write_all(b"\r\n0\r\n\r\n");
+            }
+        });
+        tauri::async_runtime::block_on(async {
+            let controller = Controller {
+                transport: Transport::Http(url),
+                secret: None,
+            };
+            for expected in [None, None, Some("rule")] {
+                assert_eq!(query_mihomo_mode(&controller).await.as_deref(), expected);
+            }
+        });
+        server.join().unwrap();
+    }
+
+    #[test]
     fn parses_clash_verge_yaml_files() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -776,7 +947,7 @@ mod tests {
                 expected
             );
         }
-        cfg.mihomo_secret = Some("explicit".into());
+        cfg.mihomo_secret_dpapi = Some(crate::credentials::protect("explicit").unwrap());
         assert_eq!(
             Controller::resolve(&cfg, &detected)
                 .unwrap()

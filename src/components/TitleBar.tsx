@@ -25,6 +25,7 @@ interface TitleBarProps {
   hideShortcut: string | null;
   hidingAll: boolean;
   proxyStatus: ProxyStatus | null;
+  proxyReadFailed: boolean;
   proxyBusy: boolean;
   onCycleTheme: () => void;
   onOpenScan: () => void;
@@ -45,6 +46,7 @@ export function TitleBar({
   hideShortcut,
   hidingAll,
   proxyStatus,
+  proxyReadFailed,
   proxyBusy,
   onCycleTheme,
   onOpenScan,
@@ -216,6 +218,7 @@ export function TitleBar({
       <div className="flex shrink-0 items-center gap-1.5">
         <ProxyPill
           status={proxyStatus}
+          readFailed={proxyReadFailed}
           busy={proxyBusy}
           onToggle={onToggleProxy}
           onChangeMode={onChangeProxyMode}

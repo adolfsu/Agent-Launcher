@@ -61,20 +61,24 @@ export function AddEditModal({ initial, onClose, onSave }: AddEditModalProps) {
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
+      const normalizePath = (path: string) => path.trim().replaceAll('/', '\\').toLowerCase();
+      const retargeted = Boolean(initial && (initial.launch_mode !== launchMode ||
+        normalizePath(initial.executable_path) !== normalizePath(executablePath)));
+      const inheritedNames = initial?.is_auto_detected && processNames === initial.process_names.join(', ');
       await onSave({
         id: initial?.id ?? '',
         name: name.trim(),
-        signature_id: initial?.signature_id ?? null,
+        signature_id: retargeted ? null : initial?.signature_id ?? null,
         kind,
         launch_mode: launchMode,
         executable_path: executablePath.trim(),
         args: args.trim(),
         working_dir: workingDir.trim() ? workingDir.trim() : null,
-        process_names: parsedProcs,
+        process_names: retargeted && inheritedNames ? [] : parsedProcs,
         description: description.trim(),
         tags: initial?.tags ?? [],
         pinned: initial?.pinned ?? false,
-        is_auto_detected: initial?.is_auto_detected ?? false,
+        is_auto_detected: !retargeted && (initial?.is_auto_detected ?? false),
       });
       onClose();
     } finally {

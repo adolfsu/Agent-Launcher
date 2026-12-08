@@ -32,10 +32,10 @@ import type {
   LauncherConfig,
   ProxyConfig,
   ProxyStatus,
-  ScanCandidate,
+  ScanReport,
 } from './types/agent';
 import { resolveNativeIcon } from './utils/agentVisuals';
-import { createFolderCoordinator } from './utils/folderController';
+import { createFolderCoordinator, latestConfig } from './utils/folderController';
 import { createProxyController } from './utils/proxyController';
 import {
   APP_THEMES,
@@ -67,8 +67,11 @@ const KIND_FOLDER_LABELS: Record<AgentKind, string> = {
   custom: '自定义软件',
 };
 
+const scanSystem = () => invoke<ScanReport>('scan_system_report');
+
 export function App() {
   const [config, setConfig] = useState<LauncherConfig>({
+    revision: -1,
     auto_check_update: true,
     skipped_version: null,
     agents: [],
@@ -81,11 +84,12 @@ export function App() {
       vpn_agent_id: null,
       proxy_server: '127.0.0.1:7897',
       mihomo_api_url: null,
-      mihomo_secret: null,
+      has_mihomo_secret: false,
     },
   });
   const [statuses, setStatuses] = useState<Record<string, AgentStatus>>({});
   const [proxyStatus, setProxyStatus] = useState<ProxyStatus | null>(null);
+  const [proxyReadFailed, setProxyReadFailed] = useState(false);
   const [proxyBusy, setProxyBusy] = useState(false);
   const [icons, setIcons] = useState<Record<string, string>>({});
   const [theme, setTheme] = useState<AppTheme>(() => readStoredTheme());
@@ -108,7 +112,7 @@ export function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [configReady, setConfigReady] = useState(false);
   const [configWarning, setConfigWarning] = useState<string | null>(null);
-  const updates = useLauncherUpdates(config, configReady, setConfig);
+
   const [editingAgent, setEditingAgent] = useState<AgentEntry | null | undefined>(undefined);
   const [cliTarget, setCliTarget] = useState<AgentEntry | null>(null);
   const [openFolderId, setOpenFolderId] = useState<string | null>(null);
@@ -139,23 +143,22 @@ export function App() {
   }, []);
 
   const runFullConfigMutation = useCallback(
-    async (
-      fn: () => Promise<LauncherConfig>,
-      options?: { authoritativeFolders?: boolean },
-    ) => {
-      const coordinator = folderCoordinatorRef.current;
-      const token = coordinator.captureFullConfigToken();
+    async (fn: () => Promise<LauncherConfig>) => {
       const cfg = await fn();
-      setConfig((prev) => coordinator.mergeFullConfig(prev, cfg, token, options));
+      setConfig((prev) => latestConfig(prev, cfg));
       return cfg;
-    },
-    [],
+    }, [],
   );
+  const updates = useLauncherUpdates(config, configReady, runFullConfigMutation);
+  useEffect(() => {
+    if (configReady) void invoke('confirm_launcher_ready').catch((e) => showNotice(String(e), true));
+  }, [configReady, showNotice]);
 
   const refreshProxyStatus = useCallback(async () => {
     await proxyControllerRef.current.poll(
       () => invoke<ProxyStatus>('get_proxy_status'),
-      setProxyStatus,
+      (status) => { setProxyStatus(status); setProxyReadFailed(false); },
+      () => { setProxyStatus(null); setProxyReadFailed(true); },
     );
   }, []);
 
@@ -163,7 +166,6 @@ export function App() {
     try {
       await runFullConfigMutation(
         () => invoke<LauncherConfig>('get_config'),
-        { authoritativeFolders: true },
       );
       setConfigReady(true);
       void invoke<string | null>('get_config_warning')
@@ -176,7 +178,7 @@ export function App() {
   }, [refreshStatuses, refreshProxyStatus, runFullConfigMutation, showNotice]);
 
   useEffect(() => {
-    void loadConfig();
+    void Promise.resolve().then(loadConfig);
   }, [loadConfig]);
 
   useEffect(() => {
@@ -336,7 +338,7 @@ export function App() {
     try {
       await invoke('restart_agent', {
         id: agent.id,
-        workingDir: agent.working_dir,
+        workingDir: null,
       });
       showNotice(`已重启 ${agent.name}`);
       setTimeout(() => void refreshStatuses(), 800);
@@ -418,7 +420,9 @@ export function App() {
       if (failCount === 0) {
         showNotice(`已一键停止全部 ${okCount} 个软件`);
       } else {
-        showNotice(`已停止 ${okCount} 个软件，${failCount} 个未成功关闭`, true);
+        const reasons = results.flatMap((result, index) => result.status === 'rejected'
+          ? [`${targets[index].name}：${String(result.reason)}`] : []);
+        showNotice(`已停止 ${okCount} 个软件。${reasons.join('；')}`, true);
       }
       setTimeout(() => void refreshStatuses(), 600);
     } finally {
@@ -428,22 +432,8 @@ export function App() {
 
   const handleDelete = async (agent: AgentEntry) => {
     try {
-      const hadPendingFolders = folderCoordinatorRef.current.getPendingCount() > 0;
-      await runFullConfigMutation(
-        () => invoke<LauncherConfig>('delete_agent', { id: agent.id }),
-        { authoritativeFolders: true },
-      );
+      await runFullConfigMutation(() => invoke<LauncherConfig>('delete_agent', { id: agent.id }));
       showNotice(`已移除 ${agent.name}`);
-      if (hadPendingFolders || folderCoordinatorRef.current.getPendingCount() > 0) {
-        void folderCoordinatorRef.current
-          .waitForIdle()
-          .then(() =>
-            runFullConfigMutation(() => invoke<LauncherConfig>('get_config'), {
-              authoritativeFolders: true,
-            }),
-          )
-          .catch(() => {});
-      }
     } catch (e) {
       showNotice(String(e), true);
     }
@@ -471,10 +461,8 @@ export function App() {
       successNotice?: string | ((folders: AgentFolder[]) => string),
     ): Promise<boolean> => {
       try {
-        const folders = await folderCoordinatorRef.current.enqueue(
-          action,
-          (act) => invoke<AgentFolder[]>('apply_folder_action', { action: act }),
-          (nextFolders) => setConfig((prev) => ({ ...prev, folders: nextFolders })),
+        const { folders } = await folderCoordinatorRef.current.enqueue(() =>
+          runFullConfigMutation(() => invoke<LauncherConfig>('apply_folder_action_config', { action })),
         );
         if (successNotice) {
           const msg =
@@ -487,7 +475,7 @@ export function App() {
         return false;
       }
     },
-    [showNotice],
+    [showNotice, runFullConfigMutation],
   );
 
   const handleCreateFolder = async () => {
@@ -548,8 +536,9 @@ export function App() {
 
   // Proxy handlers
   const handleToggleProxy = async (enable: boolean) => {
+    if (!proxyStatus) return;
     await proxyControllerRef.current.runAction(
-      () => invoke<ProxyStatus>('set_system_proxy', { enabled: enable }),
+      () => invoke<ProxyStatus>('set_system_proxy', { enabled: enable, expectedEnabled: proxyStatus.enabled }),
       setProxyBusy,
       (st) => {
         setProxyStatus(st);
@@ -558,6 +547,7 @@ export function App() {
       },
       (e) => {
         showNotice(String(e), true);
+        void Promise.resolve().then(refreshProxyStatus);
       },
     );
   };
@@ -573,6 +563,7 @@ export function App() {
       },
       (e) => {
         showNotice(String(e), true);
+        void Promise.resolve().then(refreshProxyStatus);
       },
     );
   };
@@ -718,6 +709,7 @@ export function App() {
         hideShortcut={config.hide_shortcut}
         hidingAll={hidingAll}
         proxyStatus={proxyStatus}
+        proxyReadFailed={proxyReadFailed}
         proxyBusy={proxyBusy}
         onCycleTheme={handleCycleTheme}
         onOpenScan={() => setShowScan(true)}
@@ -1131,7 +1123,7 @@ export function App() {
               invoke<LauncherConfig>('update_scan_dirs', { scanDirs: dirs }),
             );
           }}
-          onScan={() => invoke<ScanCandidate[]>('scan_system')}
+          onScan={scanSystem}
           onImport={async (cands) => {
             await runFullConfigMutation(() =>
               invoke<LauncherConfig>('import_candidates', { candidates: cands }),
@@ -1172,15 +1164,9 @@ export function App() {
           agents={config.agents}
           updates={updates}
           onSaveSettings={async (shortcut, hideShortcut, autostart, autoCheckUpdate, proxyConfig: ProxyConfig) => {
-            await invoke<LauncherConfig>('update_settings', {
-              shortcut,
-              hideShortcut,
-              autostart,
-              autoCheckUpdate,
-            });
-            await runFullConfigMutation(() =>
-              invoke<LauncherConfig>('update_proxy_config', { proxyConfig }),
-            );
+            await runFullConfigMutation(() => invoke<LauncherConfig>('update_settings', {
+              shortcut, hideShortcut, autostart, autoCheckUpdate, proxyConfig,
+            }));
             showNotice('已保存启动器与代理设置');
             void refreshProxyStatus();
           }}

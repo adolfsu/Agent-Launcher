@@ -4,11 +4,10 @@ import type {
   AgentEntry,
   AgentFolder,
   AgentStatus,
-  FolderAction,
   LauncherConfig,
   ProxyStatus,
 } from '../src/types/agent.ts';
-import { createFolderCoordinator } from '../src/utils/folderController.ts';
+import { createFolderCoordinator, latestConfig } from '../src/utils/folderController.ts';
 import { createProxyController } from '../src/utils/proxyController.ts';
 import {
   getDockStateLabel,
@@ -38,6 +37,7 @@ function makeAgent(id: string, overrides: Partial<AgentEntry> = {}): AgentEntry 
 
 function makeConfig(agents: AgentEntry[], folders: AgentFolder[] = []): LauncherConfig {
   return {
+    revision: 0,
     auto_check_update: true,
     skipped_version: null,
     agents,
@@ -50,7 +50,7 @@ function makeConfig(agents: AgentEntry[], folders: AgentFolder[] = []): Launcher
       vpn_agent_id: null,
       proxy_server: '127.0.0.1:7897',
       mihomo_api_url: null,
-      mihomo_secret: null,
+      has_mihomo_secret: false,
     },
   };
 }
@@ -65,172 +65,44 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-test('folder queue: serializes delayed moves, remove, rename, dissolve and preserves concurrent pin', async () => {
-  const coordinator = createFolderCoordinator();
-  let config = makeConfig(
-    [makeAgent('A'), makeAgent('B'), makeAgent('C')],
-    [{ id: 'f1', name: '分组1', agent_ids: [] }],
-  );
-
-  // Simulated backend folder store with persistence delay
-  let backendFolders: AgentFolder[] = structuredClone(config.folders);
-  const sentActions: FolderAction[] = [];
-
-  const delayedApply = async (action: FolderAction): Promise<AgentFolder[]> => {
-    sentActions.push(action);
-    await new Promise((r) => setTimeout(r, 15));
-    if (action.type === 'move') {
-      assert.ok('folder_id' in action, 'move action must explicitly include folder_id');
-      backendFolders = backendFolders.map((f) => ({
-        ...f,
-        agent_ids: f.agent_ids.filter((id) => id !== action.agent_id),
-      }));
-      if (action.folder_id !== null) {
-        const target = backendFolders.find((f) => f.id === action.folder_id);
-        if (!target) throw new Error('文件夹已不存在');
-        target.agent_ids.push(action.agent_id);
-      }
-    } else if (action.type === 'rename') {
-      const target = backendFolders.find((f) => f.id === action.folder_id);
-      if (!target) throw new Error('文件夹已不存在');
-      target.name = action.name;
-    } else if (action.type === 'dissolve') {
-      const idx = backendFolders.findIndex((f) => f.id === action.folder_id);
-      if (idx === -1) throw new Error('文件夹已不存在');
-      backendFolders.splice(idx, 1);
-    }
-    return structuredClone(backendFolders);
-  };
-
-  // Start a concurrent toggle_pin before folder moves complete
-  const pinToken = coordinator.captureFullConfigToken();
-  const pinResponse = deferred<LauncherConfig>();
-
-  // Rapidly click move A -> f1, move B -> f1
-  const p1 = coordinator.enqueue(
-    { type: 'move', agent_id: 'A', folder_id: 'f1' },
-    delayedApply,
-    (folders) => {
-      config = { ...config, folders };
-    },
-  );
-  const p2 = coordinator.enqueue(
-    { type: 'move', agent_id: 'B', folder_id: 'f1' },
-    delayedApply,
-    (folders) => {
-      config = { ...config, folders };
-    },
-  );
-
-  await Promise.all([p1, p2]);
-  assert.deepEqual(config.folders[0].agent_ids, ['A', 'B']);
-
-  // Now the stale toggle_pin response arrives with pinned=true for C, but OLD empty folders!
-  pinResponse.resolve(
-    makeConfig(
-      [makeAgent('A'), makeAgent('B'), makeAgent('C', { pinned: true })],
-      [{ id: 'f1', name: '分组1', agent_ids: [] }],
-    ),
-  );
-  const pinCfg = await pinResponse.promise;
-  config = coordinator.mergeFullConfig(config, pinCfg, pinToken);
-
-  // Must keep C.pinned === true AND NOT roll back folders [A, B]
-  assert.equal(config.agents.find((a) => a.id === 'C')?.pinned, true);
-  assert.deepEqual(config.folders[0].agent_ids, ['A', 'B']);
-
-  // Follow-up: move A out (explicit null), rename f1, then fail on missing folder, then dissolve f1
-  const p3 = coordinator.enqueue(
-    { type: 'move', agent_id: 'A', folder_id: null },
-    delayedApply,
-    (folders) => {
-      config = { ...config, folders };
-    },
-  );
-  const p4 = coordinator.enqueue(
-    { type: 'rename', folder_id: 'f1', name: '常用分组' },
-    delayedApply,
-    (folders) => {
-      config = { ...config, folders };
-    },
-  );
-  const pFail = coordinator.enqueue(
-    { type: 'rename', folder_id: 'missing-id', name: '不存在' },
-    delayedApply,
-    (folders) => {
-      config = { ...config, folders };
-    },
-  );
-  const p5 = coordinator.enqueue(
-    { type: 'dissolve', folder_id: 'f1' },
-    delayedApply,
-    (folders) => {
-      config = { ...config, folders };
-    },
-  );
-
-  await p3;
-  await p4;
-  await assert.rejects(pFail, /文件夹已不存在/);
-  await p5;
-
-  assert.deepEqual(config.folders, []);
-  assert.equal(config.agents.find((a) => a.id === 'C')?.pinned, true);
-  assert.deepEqual(sentActions[2], { type: 'move', agent_id: 'A', folder_id: null });
+test('folder mutations execute in order and a failed action does not block the next', async () => {
+  const queue = createFolderCoordinator();
+  const gate = deferred<void>();
+  const events: string[] = [];
+  const move = queue.enqueue(async () => { await gate.promise; events.push('move'); });
+  const missing = queue.enqueue(async () => { events.push('missing'); throw Error('missing'); });
+  const dissolve = queue.enqueue(async () => { events.push('dissolve'); });
+  gate.resolve();
+  await move;
+  await assert.rejects(missing, /missing/);
+  await dissolve;
+  assert.deepEqual(events, ['move', 'missing', 'dissolve']);
 });
 
-test('folder coordinator: authoritative delete_agent cleans folders without rolling back concurrent moves', async () => {
-  const coordinator = createFolderCoordinator();
-  let config = makeConfig(
-    [makeAgent('A'), makeAgent('B')],
-    [{ id: 'f1', name: '分组1', agent_ids: ['A'] }],
-  );
-
-  const deleteToken = coordinator.captureFullConfigToken();
-  // Concurrent move B -> f1 commits before delete_agent(A) returns
-  await coordinator.enqueue(
-    { type: 'move', agent_id: 'B', folder_id: 'f1' },
-    async () => [{ id: 'f1', name: '分组1', agent_ids: ['A', 'B'] }],
-    (folders) => {
-      config = { ...config, folders };
-    },
-  );
-
-  // delete_agent(A) returns config without A (and stale folder without B)
-  const deleteResp = makeConfig(
-    [makeAgent('B')],
-    [{ id: 'f1', name: '分组1', agent_ids: [] }],
-  );
-  config = coordinator.mergeFullConfig(config, deleteResp, deleteToken, {
-    authoritativeFolders: true,
-  });
-
-  // A is pruned, B is preserved
-  assert.deepEqual(config.folders[0].agent_ids, ['B']);
+test('out-of-order full responses preserve a later pin, folder move and authoritative deletion', () => {
+  const old = makeConfig([makeAgent('A'), makeAgent('B')]);
+  const moved = { ...old, revision: 1, folders: [{ id: 'f', name: 'tools', agent_ids: ['A', 'B'] }] };
+  const pinned = { ...moved, revision: 2, agents: [makeAgent('A'), makeAgent('B', { pinned: true })] };
+  const removed = { ...pinned, revision: 3, agents: [pinned.agents[1]], folders: [{ ...moved.folders[0], agent_ids: ['B'] }] };
+  assert.equal(latestConfig(pinned, moved), pinned);
+  assert.equal(latestConfig(old, removed), removed);
+  for (const stale of [old, moved, pinned]) assert.equal(latestConfig(removed, stale), removed);
+  assert.equal(latestConfig(removed, removed), removed);
 });
 
-test('folder coordinator: StrictMode double-invocation of mergeFullConfig preserves authoritative folders', () => {
-  const coordinator = createFolderCoordinator();
-  const initialPrev = makeConfig([], []);
-  const loadedCfg = makeConfig(
-    [makeAgent('A'), makeAgent('B'), makeAgent('C')],
-    [
-      { id: 'f1', name: '桌面端应用', agent_ids: ['A', 'B'] },
-      { id: 'f2', name: 'CLI 命令行', agent_ids: ['C'] },
-    ],
-  );
-
-  // Simulate React 19 StrictMode invoking the setConfig updater twice with the SAME prev & token
-  const token = coordinator.captureFullConfigToken();
-  const firstPass = coordinator.mergeFullConfig(initialPrev, loadedCfg, token, {
-    authoritativeFolders: true,
-  });
-  const secondPass = coordinator.mergeFullConfig(initialPrev, loadedCfg, token, {
-    authoritativeFolders: true,
-  });
-
-  assert.equal(firstPass.folders.length, 2);
-  assert.deepEqual(secondPass.folders, loadedCfg.folders);
+test('proxy status read error survives an older successful poll and clears on a new read', async () => {
+  const controller = createProxyController();
+  const pending = deferred<ProxyStatus>();
+  let state = 'loading';
+  const update = () => { state = 'ready'; };
+  const failed = () => { state = 'failed'; };
+  const older = controller.poll(() => pending.promise, update, failed);
+  await controller.poll(async () => { throw Error('read'); }, update, failed);
+  pending.resolve({ enabled: true } as ProxyStatus);
+  await older;
+  assert.equal(state, 'failed');
+  await controller.poll(() => pending.promise, update, failed);
+  assert.equal(state, 'ready');
 });
 
 test('window actions: covers all 4 running/window_state combinations for primary and secondary clicks', () => {
