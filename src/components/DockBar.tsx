@@ -1,5 +1,6 @@
 import { Pin } from 'lucide-react';
 import type { AgentEntry, AgentStatus } from '../types/agent';
+import { getDockStateLabel } from '../utils/windowActions';
 import { AgentIconAvatar } from './AgentIconAvatar';
 
 interface DockBarProps {
@@ -34,15 +35,8 @@ export function DockBar({
             const status = statuses[agent.id];
             const running = status?.running ?? false;
             const busy = running && status?.activity === 'busy';
-            const windowState = status?.window_state ?? 'none';
             const isActionBusy = Boolean(busyIds[agent.id]);
-            const stateLabel = !running
-              ? '未启动 · 左键启动'
-              : windowState === 'hidden'
-                ? '窗口已隐藏 · 左键激活'
-                : windowState === 'visible'
-                  ? `${busy ? '任务运行中' : '运行中（空闲）'} · 左键激活 / 右键隐藏`
-                  : `${busy ? '后台忙碌' : '后台运行中'}`;
+            const stateLabel = getDockStateLabel(status);
 
             return (
               <button

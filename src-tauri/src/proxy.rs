@@ -121,14 +121,13 @@ fn read_reg_raw(subkey: &str, name: &str) -> Result<Option<(u32, Vec<u8>)>, Stri
     }
 }
 
-fn write_reg_dword(subkey: &str, name: &str, value: u32) -> Result<(), String> {
-    let bytes = value.to_le_bytes();
+fn write_reg_value(subkey: &str, name: &str, kind: u32, bytes: &[u8]) -> Result<(), String> {
     let code = unsafe {
         RegSetKeyValueW(
             HKEY_CURRENT_USER,
             wide(subkey).as_ptr(),
             wide(name).as_ptr(),
-            REG_DWORD,
+            kind,
             bytes.as_ptr().cast(),
             bytes.len() as u32,
         )
@@ -136,35 +135,23 @@ fn write_reg_dword(subkey: &str, name: &str, value: u32) -> Result<(), String> {
     if code == ERROR_SUCCESS {
         Ok(())
     } else {
-        Err(format!("写入系统代理开关失败：{code}"))
+        Err(format!("写入系统代理 {name} 失败：{code}"))
     }
 }
 
 fn write_reg_sz(subkey: &str, name: &str, value: &str) -> Result<(), String> {
-    let bytes: Vec<u8> = wide(value)
-        .into_iter()
-        .flat_map(u16::to_le_bytes)
-        .collect();
-    let code = unsafe {
-        RegSetKeyValueW(
-            HKEY_CURRENT_USER,
-            wide(subkey).as_ptr(),
-            wide(name).as_ptr(),
-            REG_SZ,
-            bytes.as_ptr().cast(),
-            bytes.len() as u32,
-        )
-    };
-    if code == ERROR_SUCCESS {
-        Ok(())
-    } else {
-        Err(format!("写入系统代理地址失败：{code}"))
-    }
+    let bytes: Vec<u8> = wide(value).into_iter().flat_map(u16::to_le_bytes).collect();
+    write_reg_value(subkey, name, REG_SZ, &bytes)
 }
 
 fn notify_system_proxy_changed() {
     unsafe {
-        InternetSetOptionW(ptr::null_mut(), INTERNET_OPTION_SETTINGS_CHANGED, ptr::null(), 0);
+        InternetSetOptionW(
+            ptr::null_mut(),
+            INTERNET_OPTION_SETTINGS_CHANGED,
+            ptr::null(),
+            0,
+        );
         InternetSetOptionW(ptr::null_mut(), INTERNET_OPTION_REFRESH, ptr::null(), 0);
     }
 }
@@ -192,25 +179,62 @@ pub fn read_system_proxy() -> Result<(bool, String), String> {
     Ok((enabled, server))
 }
 
-pub fn set_system_proxy(enabled: bool, server: Option<&str>) -> Result<(), String> {
-    if enabled {
-        if let Some(addr) = server.map(str::trim).filter(|s| !s.is_empty()) {
-            write_reg_sz(INTERNET_SETTINGS_KEY, "ProxyServer", addr)?;
+fn set_system_proxy(enabled: bool, server: Option<&str>) -> Result<(), String> {
+    let key = INTERNET_SETTINGS_KEY;
+    let previous = if let Some(addr) = server {
+        let value = read_reg_raw(key, "ProxyServer")?;
+        write_reg_sz(key, "ProxyServer", addr)?;
+        Some(value)
+    } else {
+        None
+    };
+    if let Err(err) = write_reg_value(
+        key,
+        "ProxyEnable",
+        REG_DWORD,
+        &u32::from(enabled).to_le_bytes(),
+    ) {
+        if let Some(previous) = previous {
+            let rollback = match previous {
+                Some((kind, value)) => write_reg_value(key, "ProxyServer", kind, &value),
+                None => {
+                    use windows_sys::Win32::System::Registry::{
+                        RegDeleteKeyValueW, HKEY_CURRENT_USER,
+                    };
+                    let code = unsafe {
+                        RegDeleteKeyValueW(
+                            HKEY_CURRENT_USER,
+                            wide(key).as_ptr(),
+                            wide("ProxyServer").as_ptr(),
+                        )
+                    };
+                    if matches!(code, ERROR_SUCCESS | ERROR_FILE_NOT_FOUND) {
+                        Ok(())
+                    } else {
+                        Err(code.to_string())
+                    }
+                }
+            };
+            if let Err(e) = rollback {
+                return Err(format!("{err}；恢复原代理地址失败：{e}"));
+            }
         }
+        return Err(err);
     }
-    write_reg_dword(INTERNET_SETTINGS_KEY, "ProxyEnable", u32::from(enabled))?;
     notify_system_proxy_changed();
     Ok(())
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Default)]
 pub struct DetectedClashVerge {
     pub mixed_port: Option<u16>,
-    pub external_controller: Option<String>,
-    pub secret: Option<String>,
+    http: Option<reqwest::Url>,
+    pipe: Option<String>,
+    secret: Option<String>,
+    has_runtime_config: bool,
 }
 
-fn parse_yaml_scalar<'a>(content: &'a str, key: &str) -> Option<String> {
+fn parse_yaml_scalar(content: &str, key: &str) -> Option<String> {
     for raw_line in content.lines() {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -226,34 +250,75 @@ fn parse_yaml_scalar<'a>(content: &'a str, key: &str) -> Option<String> {
         let Some(after_colon) = rest.trim_start().strip_prefix(':') else {
             continue;
         };
-        let val = after_colon
-            .split('#')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .trim_matches('"')
-            .trim_matches('\'')
-            .trim();
-        if !val.is_empty() && val != "null" && val != "~" {
-            return Some(val.to_string());
-        }
+        let value = after_colon.trim();
+        let scalar = if let Some(after) = value.strip_prefix('\'') {
+            let end = after.rfind('\'')?;
+            after[..end].replace("''", "'")
+        } else if value.starts_with('"') {
+            // JSON string escaping covers the double-quoted paths emitted by Clash.
+            serde_json::Deserializer::from_str(value)
+                .into_iter::<String>()
+                .next()?
+                .ok()?
+        } else {
+            let end = value
+                .char_indices()
+                .find(|(i, c)| *c == '#' && (*i == 0 || value[..*i].ends_with(char::is_whitespace)))
+                .map_or(value.len(), |(i, _)| i);
+            let plain = value[..end].trim();
+            if matches!(plain, "null" | "~") {
+                return None;
+            }
+            plain.to_owned()
+        };
+        return (!scalar.is_empty()).then_some(scalar);
     }
     None
 }
 
-fn normalize_controller_url(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
+fn normalize_controller_url(raw: &str) -> Option<reqwest::Url> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.contains('\\') {
         return None;
     }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        return Some(trimmed.to_string());
+    let mut url = if raw.contains("://") {
+        reqwest::Url::parse(raw)
+    } else if let Some(port) = raw.strip_prefix(':') {
+        reqwest::Url::parse(&format!("http://127.0.0.1:{port}"))
+    } else {
+        reqwest::Url::parse(&format!("http://{raw}"))
     }
-    if let Some(port) = trimmed.strip_prefix(':') {
-        return Some(format!("http://127.0.0.1:{port}"));
+    .ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
     }
-    let host_port = trimmed.replace("0.0.0.0:", "127.0.0.1:");
-    Some(format!("http://{host_port}"))
+    match url.host_str()? {
+        "0.0.0.0" => url.set_host(Some("127.0.0.1")).ok()?,
+        "[::]" => url.set_host(Some("[::1]")).ok()?,
+        _ => {}
+    }
+    let path = format!("{}/configs", url.path().trim_end_matches('/'));
+    url.set_path(&path);
+    Some(url)
+}
+
+fn local_pipe(path: &str) -> Option<String> {
+    let path = path.trim();
+    let name = path.get(9..)?;
+    if !path.get(..9)?.eq_ignore_ascii_case(r"\\.\pipe\")
+        || name.is_empty()
+        || name.contains(['\\', '/', '\0'])
+        || matches!(name, "." | "..")
+    {
+        return None;
+    }
+    Some(path.to_ascii_lowercase())
 }
 
 fn clash_verge_config_dirs() -> Vec<PathBuf> {
@@ -275,25 +340,36 @@ pub fn detect_clash_verge_in(dir: &Path) -> DetectedClashVerge {
             }
         }
     }
-    for file in ["clash-verge.yaml", "config.yaml"] {
-        if let Ok(cfg) = std::fs::read_to_string(dir.join(file)) {
-            if result.mixed_port.is_none() {
-                if let Some(port_str) = parse_yaml_scalar(&cfg, "mixed-port") {
-                    if let Ok(port) = port_str.parse::<u16>() {
-                        result.mixed_port = Some(port);
-                    }
-                }
-            }
-            if result.external_controller.is_none() {
-                if let Some(ctrl) = parse_yaml_scalar(&cfg, "external-controller") {
-                    result.external_controller = normalize_controller_url(&ctrl);
-                }
-            }
-            if result.secret.is_none() {
-                result.secret = parse_yaml_scalar(&cfg, "secret");
+    // A generated runtime file is authoritative, even when it explicitly disables TCP.
+    // Never combine its address or credentials with values from an older template.
+    let runtime = match std::fs::read_to_string(dir.join("clash-verge.yaml")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::read_to_string(dir.join("config.yaml"))
+        }
+        other => other,
+    };
+    let cfg = match runtime {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            result.has_runtime_config = e.kind() != std::io::ErrorKind::NotFound;
+            return result;
+        }
+    };
+    result.has_runtime_config = true;
+    if result.mixed_port.is_none() {
+        if let Some(port_str) = parse_yaml_scalar(&cfg, "mixed-port") {
+            if let Ok(port) = port_str.parse::<u16>() {
+                result.mixed_port = Some(port);
             }
         }
     }
+    result.pipe = parse_yaml_scalar(&cfg, "external-controller-pipe")
+        .as_deref()
+        .and_then(local_pipe);
+    result.http = parse_yaml_scalar(&cfg, "external-controller")
+        .as_deref()
+        .and_then(normalize_controller_url);
+    result.secret = parse_yaml_scalar(&cfg, "secret");
     result
 }
 
@@ -301,7 +377,7 @@ pub fn detect_clash_verge() -> DetectedClashVerge {
     for dir in clash_verge_config_dirs() {
         if dir.is_dir() {
             let detected = detect_clash_verge_in(&dir);
-            if detected.mixed_port.is_some() || detected.external_controller.is_some() {
+            if detected.mixed_port.is_some() || detected.has_runtime_config {
                 return detected;
             }
         }
@@ -339,42 +415,95 @@ fn effective_proxy_server(proxy_cfg: &ProxyConfig, detected: &DetectedClashVerge
     }
 }
 
-fn effective_mihomo_endpoint(
-    proxy_cfg: &ProxyConfig,
-    detected: &DetectedClashVerge,
-) -> (Option<String>, Option<String>) {
-    let url = proxy_cfg
-        .mihomo_api_url
-        .as_deref()
-        .and_then(normalize_controller_url)
-        .or_else(|| detected.external_controller.clone())
-        .or_else(|| Some("http://127.0.0.1:9097".to_string()));
-    let secret = proxy_cfg
-        .mihomo_secret
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| detected.secret.clone());
-    (url, secret)
+#[derive(Clone, PartialEq, Eq)]
+enum Transport {
+    Pipe(String),
+    Http(reqwest::Url),
 }
 
-fn build_local_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_millis(900))
-        .build()
-        .map_err(|e| format!("创建本地 HTTP 客户端失败：{e}"))
+struct Controller {
+    transport: Transport,
+    secret: Option<String>,
 }
 
-async fn query_mihomo_mode(base_url: &str, secret: Option<&str>) -> Option<String> {
-    let client = build_local_client().ok()?;
-    let url = format!("{}/configs", base_url.trim_end_matches('/'));
-    let mut req = client.get(url);
-    if let Some(s) = secret.filter(|s| !s.is_empty()) {
-        req = req.bearer_auth(s);
+impl Controller {
+    fn resolve(cfg: &ProxyConfig, detected: &DetectedClashVerge) -> Result<Self, String> {
+        let pipe = detected.pipe.clone().map(Transport::Pipe);
+        let http = detected.http.clone().map(Transport::Http);
+        let manual = cfg
+            .mihomo_api_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let transport = if let Some(addr) = manual {
+            local_pipe(addr)
+                .map(Transport::Pipe)
+                .or_else(|| normalize_controller_url(addr).map(Transport::Http))
+                .ok_or("Mihomo 控制接口地址无效")?
+        } else {
+            pipe.clone()
+                .or_else(|| http.clone())
+                .or_else(|| {
+                    // Preserve the original default for standalone installations only.
+                    // An existing runtime file may deliberately disable its HTTP listener.
+                    if detected.has_runtime_config {
+                        None
+                    } else {
+                        normalize_controller_url("127.0.0.1:9097").map(Transport::Http)
+                    }
+                })
+                .ok_or("未找到运行配置中的 Mihomo 控制接口，请在设置中指定地址")?
+        };
+        let same_target = Some(&transport) == pipe.as_ref() || Some(&transport) == http.as_ref();
+        let secret = cfg
+            .mihomo_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                if same_target {
+                    detected.secret.clone()
+                } else {
+                    None
+                }
+            });
+        Ok(Self { transport, secret })
     }
-    let resp = req.send().await.ok()?;
+
+    fn request(&self, method: reqwest::Method) -> Result<reqwest::RequestBuilder, String> {
+        let mut builder = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_millis(1500));
+        let url = match &self.transport {
+            Transport::Pipe(name) => {
+                builder = builder.windows_named_pipe(name.as_str());
+                // The pipe connector ignores DNS; HTTP still needs an origin-form request target.
+                "http://localhost/configs"
+            }
+            Transport::Http(url) => url.as_str(),
+        };
+        let mut request = builder
+            .build()
+            .map_err(|e| format!("创建控制接口客户端失败：{e}"))?
+            .request(method, url);
+        if let Some(secret) = &self.secret {
+            request = request.bearer_auth(secret);
+        }
+        Ok(request)
+    }
+}
+
+async fn query_mihomo_mode(controller: &Controller) -> Option<String> {
+    let resp = controller
+        .request(reqwest::Method::GET)
+        .ok()?
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -385,10 +514,7 @@ async fn query_mihomo_mode(base_url: &str, secret: Option<&str>) -> Option<Strin
         .map(|s| s.to_lowercase())
 }
 
-pub async fn set_mihomo_mode(
-    proxy_cfg: &ProxyConfig,
-    mode: &str,
-) -> Result<String, String> {
+pub async fn set_mihomo_mode(proxy_cfg: &ProxyConfig, mode: &str) -> Result<String, String> {
     let normalized = match mode.trim().to_lowercase().as_str() {
         "rule" => "rule",
         "global" => "global",
@@ -396,18 +522,16 @@ pub async fn set_mihomo_mode(
         other => return Err(format!("不支持的代理模式：{other}")),
     };
     let detected = detect_clash_verge();
-    let (Some(base_url), secret) = effective_mihomo_endpoint(proxy_cfg, &detected) else {
-        return Err("未找到 Clash Verge / Mihomo 控制接口地址".into());
-    };
-    let client = build_local_client()?;
-    let url = format!("{}/configs", base_url.trim_end_matches('/'));
-    let mut req = client
-        .patch(url)
+    let controller = Controller::resolve(proxy_cfg, &detected)?;
+    patch_mode(&controller, normalized).await?;
+    Ok(normalized.to_string())
+}
+
+async fn patch_mode(controller: &Controller, normalized: &str) -> Result<(), String> {
+    let req = controller
+        .request(reqwest::Method::PATCH)?
         .header("Content-Type", "application/json")
         .body(format!(r#"{{"mode":"{normalized}"}}"#));
-    if let Some(s) = secret.as_deref().filter(|s| !s.is_empty()) {
-        req = req.bearer_auth(s);
-    }
     let resp = req
         .send()
         .await
@@ -418,7 +542,7 @@ pub async fn set_mihomo_mode(
             resp.status().as_u16()
         ));
     }
-    Ok(normalized.to_string())
+    Ok(())
 }
 
 pub async fn get_proxy_status(
@@ -441,10 +565,9 @@ pub async fn get_proxy_status(
     } else {
         false
     };
-    let (base_url, secret) = effective_mihomo_endpoint(proxy_cfg, &detected);
-    let mihomo_mode = match base_url.as_deref() {
-        Some(url) => query_mihomo_mode(url, secret.as_deref()).await,
-        None => None,
+    let mihomo_mode = match Controller::resolve(proxy_cfg, &detected) {
+        Ok(controller) => query_mihomo_mode(&controller).await,
+        Err(_) => None,
     };
 
     Ok(ProxyStatus {
@@ -463,10 +586,9 @@ pub async fn toggle_system_proxy(
     proxy_cfg: &ProxyConfig,
     enable: bool,
 ) -> Result<ProxyStatus, String> {
-    let detected = detect_clash_verge();
-    let server = effective_proxy_server(proxy_cfg, &detected);
-
     if enable {
+        let server = effective_proxy_server(proxy_cfg, &detect_clash_verge());
+        let targets = proxy_targets(&server)?;
         if let Some(vpn_agent) = resolve_vpn_agent(agents, proxy_cfg) {
             let running = process::get_agent_statuses(std::slice::from_ref(vpn_agent))
                 .first()
@@ -474,15 +596,100 @@ pub async fn toggle_system_proxy(
                 .unwrap_or(false);
             if !running {
                 process::start_agent(vpn_agent, None)?;
-                tokio::time::sleep(Duration::from_millis(800)).await;
             }
         }
-        set_system_proxy(true, Some(&server))?;
+        enable_when_ready(&targets, Duration::from_secs(8), || {
+            set_system_proxy(true, Some(&server))
+        })
+        .await?;
     } else {
         set_system_proxy(false, None)?;
     }
 
     get_proxy_status(agents, proxy_cfg).await
+}
+
+// Windows accepts a single host:port or a semicolon-separated per-protocol list.
+fn proxy_targets(server: &str) -> Result<Vec<(String, u16)>, String> {
+    let mut targets = Vec::new();
+    let per_protocol = server.contains('=');
+    for spec in server.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let authority = if per_protocol {
+            let (scheme, address) = spec.split_once('=').ok_or("代理地址格式无效")?;
+            if !matches!(
+                scheme.trim().to_ascii_lowercase().as_str(),
+                "http" | "https" | "ftp" | "socks"
+            ) {
+                return Err("不支持的系统代理协议".into());
+            }
+            address.trim()
+        } else {
+            if !targets.is_empty() {
+                return Err("多个代理地址需要标明协议".into());
+            }
+            spec
+        };
+        let (host, port) = authority
+            .rsplit_once(':')
+            .ok_or("代理地址须包含主机和端口")?;
+        let port = port
+            .parse::<u16>()
+            .ok()
+            .filter(|p| *p != 0)
+            .ok_or("代理端口无效")?;
+        let host = if let Some(host) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+            host.parse::<std::net::Ipv6Addr>()
+                .map_err(|_| "IPv6 代理地址无效")?
+                .to_string()
+        } else {
+            if host.is_empty()
+                || host
+                    .chars()
+                    .any(|c| !(c.is_alphanumeric() || matches!(c, '.' | '-' | '_')))
+            {
+                return Err("代理主机名无效".into());
+            }
+            host.to_owned()
+        };
+        let target = (host, port);
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
+    }
+    if targets.is_empty() {
+        return Err("未配置系统代理地址".into());
+    }
+    Ok(targets)
+}
+
+async fn enable_when_ready(
+    targets: &[(String, u16)],
+    budget: Duration,
+    commit: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let probe = async {
+        loop {
+            let mut ready = true;
+            for (host, port) in targets {
+                let connect = tokio::net::TcpStream::connect((host.as_str(), *port));
+                if !matches!(
+                    tokio::time::timeout(Duration::from_millis(600), connect).await,
+                    Ok(Ok(_))
+                ) {
+                    ready = false;
+                    break;
+                }
+            }
+            if ready {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    tokio::time::timeout(budget, probe)
+        .await
+        .map_err(|_| "代理端口未就绪，已保留原系统代理设置；请检查客户端和端口")?;
+    commit()
 }
 
 #[cfg(test)]
@@ -505,25 +712,200 @@ mod tests {
         let detected = detect_clash_verge_in(dir.path());
         assert_eq!(detected.mixed_port, Some(7897));
         assert_eq!(
-            detected.external_controller.as_deref(),
-            Some("http://127.0.0.1:9097")
+            detected.http.as_ref().map(reqwest::Url::as_str),
+            Some("http://127.0.0.1:9097/configs")
         );
         assert_eq!(detected.secret.as_deref(), Some("my-secret"));
     }
 
     #[test]
     fn normalizes_controller_urls() {
-        assert_eq!(
-            normalize_controller_url(":9097").as_deref(),
-            Some("http://127.0.0.1:9097")
+        for raw in [":9097", "0.0.0.0:9097", "http://127.0.0.1:9097/"] {
+            assert_eq!(
+                normalize_controller_url(raw).unwrap().as_str(),
+                "http://127.0.0.1:9097/configs"
+            );
+        }
+    }
+
+    #[test]
+    fn default_http_is_only_used_in_the_absence_of_a_runtime_config() {
+        let cfg = ProxyConfig::default();
+        let mut detected = DetectedClashVerge {
+            secret: Some("unbound".into()),
+            ..Default::default()
+        };
+        let controller = Controller::resolve(&cfg, &detected).unwrap();
+        assert!(
+            matches!(&controller.transport, Transport::Http(url) if url.as_str() == "http://127.0.0.1:9097/configs")
         );
+        assert!(controller.secret.is_none());
+        detected.has_runtime_config = true;
+        assert!(Controller::resolve(&cfg, &detected).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("clash-verge.yaml"), [0xff]).unwrap();
+        std::fs::write(dir.path().join("config.yaml"), "external-controller: :9097").unwrap();
+        assert!(Controller::resolve(&cfg, &detect_clash_verge_in(dir.path())).is_err());
+    }
+
+    #[test]
+    fn detected_secret_is_bound_to_runtime_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("clash-verge.yaml"),
+            "external-controller: 127.0.0.1:9097\nsecret: 'one#key'\n",
+        )
+        .unwrap();
+        let detected = detect_clash_verge_in(dir.path());
+        let mut cfg = ProxyConfig::default();
+        for (addr, expected) in [
+            (None, Some("one#key")),
+            (Some("http://127.0.0.1:9097/"), Some("one#key")),
+            (Some("127.0.0.1:9098"), None),
+            (Some("https://127.0.0.1:9097"), None),
+            (Some("127.0.0.1:9097/other"), None),
+            (Some("http://elsewhere.invalid:9097"), None),
+        ] {
+            cfg.mihomo_api_url = addr.map(str::to_owned);
+            assert_eq!(
+                Controller::resolve(&cfg, &detected)
+                    .unwrap()
+                    .secret
+                    .as_deref(),
+                expected
+            );
+        }
+        cfg.mihomo_secret = Some("explicit".into());
         assert_eq!(
-            normalize_controller_url("0.0.0.0:9090").as_deref(),
-            Some("http://127.0.0.1:9090")
+            Controller::resolve(&cfg, &detected)
+                .unwrap()
+                .secret
+                .as_deref(),
+            Some("explicit")
         );
-        assert_eq!(
-            normalize_controller_url("http://127.0.0.1:9097/").as_deref(),
-            Some("http://127.0.0.1:9097")
-        );
+        cfg.mihomo_api_url = Some("invalid://bad".into());
+        assert!(Controller::resolve(&cfg, &detected).is_err());
+        assert!(local_pipe(r"\\remote\pipe\core").is_none());
+    }
+
+    #[test]
+    fn runtime_pipe_uses_http_get_and_patch_without_contacting_template_endpoint() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::windows::named_pipe::ServerOptions,
+        };
+        tauri::async_runtime::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let pipe = format!(r"\\.\pipe\launcher-test-{}", uuid::Uuid::new_v4());
+            std::fs::write(
+                dir.path().join("clash-verge.yaml"),
+                format!("external-controller: ''\nexternal-controller-pipe: '{pipe}'\n"),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join("config.yaml"),
+                "external-controller: 127.0.0.1:9097\nsecret: stale\n",
+            )
+            .unwrap();
+            let detected = detect_clash_verge_in(dir.path());
+            let c = Controller::resolve(&ProxyConfig::default(), &detected).unwrap();
+            assert!(matches!(c.transport, Transport::Pipe(_)));
+            assert!(detected.http.is_none() && c.secret.is_none());
+            for patch in [false, true] {
+                let mut server = ServerOptions::new()
+                    .first_pipe_instance(true)
+                    .create(&pipe)
+                    .unwrap();
+                let task = tokio::spawn(async move {
+                    server.connect().await.unwrap();
+                    let mut request = Vec::new();
+                    loop {
+                        let mut chunk = [0u8; 1024];
+                        let n = server.read(&mut chunk).await.unwrap();
+                        assert!(n > 0 && request.len() < 8192);
+                        request.extend_from_slice(&chunk[..n]);
+                        if request.windows(4).any(|w| w == b"\r\n\r\n")
+                            && (!patch || request.ends_with(br#"{"mode":"global"}"#))
+                        {
+                            break;
+                        }
+                    }
+                    assert!(request.starts_with(if patch {
+                        b"PATCH /configs HTTP/"
+                    } else {
+                        b"GET /configs HTTP/"
+                    }));
+                    server.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"mode\":\"rule\"}").await.unwrap();
+                    // Keep the handle alive until the client has consumed the response.
+                    let _ = server.read_u8().await;
+                });
+                if patch {
+                    patch_mode(&c, "global").await.unwrap();
+                } else {
+                    assert_eq!(query_mihomo_mode(&c).await.as_deref(), Some("rule"));
+                }
+                tokio::time::timeout(Duration::from_secs(3), task)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn proxy_readiness_gates_commit_for_all_configured_ports() {
+        let targets =
+            proxy_targets("http=localhost:80;https=[::1]:443;socks=localhost:80").unwrap();
+        assert_eq!(targets, [("localhost".into(), 80), ("::1".into(), 443)]);
+        for bad in [
+            "",
+            "http://host:80",
+            "host:0",
+            "x:65536",
+            "http=x:88;broken",
+        ] {
+            assert!(proxy_targets(bad).is_err());
+        }
+        tauri::async_runtime::block_on(async {
+            let ready = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let unavailable = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let available = ("127.0.0.1".into(), ready.local_addr().unwrap().port());
+            let second = ("127.0.0.1".into(), unavailable.local_addr().unwrap().port());
+            drop(unavailable);
+            let mut commits = 0;
+            let both = [available, second.clone()];
+            assert!(enable_when_ready(&both, Duration::from_millis(100), || {
+                commits += 1;
+                Ok(())
+            })
+            .await
+            .is_err());
+            assert_eq!(commits, 0);
+            let listener = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(75)).await;
+                std::net::TcpListener::bind((second.0.as_str(), second.1)).unwrap()
+            });
+            enable_when_ready(&both, Duration::from_secs(3), || {
+                commits += 1;
+                Ok(())
+            })
+            .await
+            .unwrap();
+            assert_eq!(commits, 1);
+            drop(listener.await.unwrap());
+        });
+    }
+
+    #[test]
+    #[ignore = "read-only smoke test; requires a running local Clash Verge named pipe"]
+    fn installed_clash_pipe_reports_mode_read_only() {
+        let c = Controller::resolve(&ProxyConfig::default(), &detect_clash_verge()).unwrap();
+        assert!(matches!(c.transport, Transport::Pipe(_)));
+        let mode = tauri::async_runtime::block_on(query_mihomo_mode(&c));
+        assert!(matches!(
+            mode.as_deref(),
+            Some("global" | "direct" | "rule")
+        ));
     }
 }

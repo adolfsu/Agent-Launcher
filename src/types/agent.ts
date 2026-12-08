@@ -38,6 +38,14 @@ export interface AgentFolder {
   agent_ids: string[];
 }
 
+export type FolderAction =
+  | { type: 'create'; name: string }
+  | { type: 'rename'; folder_id: string; name: string }
+  | { type: 'dissolve'; folder_id: string }
+  | { type: 'move'; agent_id: string; folder_id: string | null }
+  | { type: 'merge'; target_id: string; dragged_id: string; name: string }
+  | { type: 'organize' };
+
 export interface ProxyConfig {
   vpn_agent_id: string | null;
   proxy_server: string;

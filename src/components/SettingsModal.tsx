@@ -1,15 +1,18 @@
 import { invoke } from '@tauri-apps/api/core';
-import { Keyboard, RotateCcw, Settings, Shield, Trash2, X } from 'lucide-react';
+import { Keyboard, Palette, RotateCcw, Settings, Shield, Sparkles, Sun, Trash2, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { LauncherUpdates } from './LauncherUpdates';
 import type { useLauncherUpdates } from '../hooks/useLauncherUpdates';
 import type { AgentEntry, ProxyConfig } from '../types/agent';
+import { APP_THEMES, type AppTheme } from '../utils/theme';
 
 interface SettingsModalProps {
   currentShortcut: string | null;
   currentHideShortcut: string | null;
   currentAutoCheck: boolean;
   currentProxyConfig: ProxyConfig;
+  currentTheme: AppTheme;
+  onChangeTheme: (theme: AppTheme) => void;
   agents: AgentEntry[];
   updates: ReturnType<typeof useLauncherUpdates>;
   onSaveSettings: (
@@ -103,6 +106,8 @@ export function SettingsModal({
   currentHideShortcut,
   currentAutoCheck,
   currentProxyConfig,
+  currentTheme,
+  onChangeTheme,
   agents,
   updates,
   onSaveSettings,
@@ -208,8 +213,8 @@ export function SettingsModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-      <div className="max-h-[calc(100dvh-2rem)] w-full max-w-lg overflow-y-auto rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm">
+      <div className="theme-modal-surface animate-modal-spring max-h-[calc(100dvh-2rem)] w-full max-w-lg overflow-y-auto rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <Settings className="h-5 w-5 text-indigo-400" />
@@ -226,6 +231,43 @@ export function SettingsModal({
         </div>
 
         <div className="mt-5 space-y-4">
+          {/* Appearance & Material Theme Selector */}
+          <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4">
+            <div className="flex items-center gap-2">
+              <Palette className="h-4 w-4 text-indigo-400" />
+              <h3 className="text-sm font-medium text-slate-100">外观与窗口材质</h3>
+            </div>
+            <p className="mt-1 text-xs text-slate-400">
+              即时切换并保存，顶部标题栏也支持一键循环切换。
+            </p>
+            <div className="mt-3 grid grid-cols-2 gap-2.5">
+              {APP_THEMES.map((item) => {
+                const active = currentTheme === item.id;
+                const Icon = item.id === 'mica' ? Sparkles : Sun;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => onChangeTheme(item.id)}
+                    className={`flex cursor-pointer flex-col items-start gap-1 rounded-xl border p-2.5 text-left transition ${
+                      active
+                        ? 'border-indigo-500 bg-indigo-500/15 ring-1 ring-indigo-500/40'
+                        : 'border-slate-800 bg-slate-900/70 hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="flex items-center gap-1.5">
+                      <Icon className="h-3.5 w-3.5 text-indigo-400" />
+                      <span className="text-xs font-semibold text-slate-100">{item.label}</span>
+                    </div>
+                    <span className="text-[10px] leading-snug text-slate-400">
+                      {item.description}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           <LauncherUpdates state={updates} autoCheck={autoCheck} setAutoCheck={setAutoCheck} />
           <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4">
             <div className="flex items-start justify-between gap-4">
@@ -374,9 +416,12 @@ export function SettingsModal({
                   onChange={(e) =>
                     setProxyDraft((p) => ({ ...p, mihomo_secret: e.target.value || null }))
                   }
-                  placeholder="留空则自动从 Clash Verge 配置读取"
+                  placeholder="留空时仅同一探测接口复用本地密钥"
                   className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-cyan-500"
                 />
+                <p className="mt-1 text-[11px] leading-relaxed text-slate-500">
+                  留空仅在连接自动探测到的同一本地接口时复用 Clash Verge 本地密钥；手填其他控制接口地址时，请填写该接口自身的密钥。
+                </p>
               </div>
             </div>
           </div>

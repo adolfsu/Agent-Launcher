@@ -67,7 +67,7 @@ export function CliLaunchModal({
       aria-labelledby="cli-launch-title"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
     >
-      <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl">
+      <div className="theme-modal-surface animate-modal-spring w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <Terminal className="h-5 w-5 text-indigo-400" />

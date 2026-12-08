@@ -3,28 +3,24 @@ import { listen } from '@tauri-apps/api/event';
 import {
   AlertTriangle,
   Bot,
-  EyeOff,
   FolderPlus,
   Folders,
   LayoutGrid,
-  Plus,
-  Radar,
   Search,
-  Settings,
-  Sparkles,
   Wand2,
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ActiveQueuePanel } from './components/ActiveQueuePanel';
 import { AddEditModal } from './components/AddEditModal';
-import { AgentTile } from './components/AgentTile';
 import { CliLaunchModal } from './components/CliLaunchModal';
-import { DockBar } from './components/DockBar';
+import { FocusStage } from './components/FocusStage';
 import { FolderModal } from './components/FolderModal';
 import { FolderTile } from './components/FolderTile';
-import { ProxyPill } from './components/ProxyPill';
 import { ScanModal } from './components/ScanModal';
 import { SettingsModal } from './components/SettingsModal';
+import { SpatialTile } from './components/SpatialTile';
+import { TitleBar } from './components/TitleBar';
 import { UpdateModal } from './components/UpdateModal';
 import { useLauncherUpdates } from './hooks/useLauncherUpdates';
 import type {
@@ -32,12 +28,23 @@ import type {
   AgentFolder,
   AgentKind,
   AgentStatus,
+  FolderAction,
   LauncherConfig,
   ProxyConfig,
   ProxyStatus,
   ScanCandidate,
 } from './types/agent';
-import { GROUP_ORDER, resolveNativeIcon } from './utils/agentVisuals';
+import { resolveNativeIcon } from './utils/agentVisuals';
+import { createFolderCoordinator } from './utils/folderController';
+import { createProxyController } from './utils/proxyController';
+import {
+  APP_THEMES,
+  applyWindowTheme,
+  getNextTheme,
+  readStoredTheme,
+  type AppTheme,
+} from './utils/theme';
+import { resolvePrimaryAction, resolveSecondaryAction } from './utils/windowActions';
 
 type FilterTab = 'all' | 'running' | 'desktop' | 'cli' | 'service' | 'router' | 'vpn';
 
@@ -81,6 +88,7 @@ export function App() {
   const [proxyStatus, setProxyStatus] = useState<ProxyStatus | null>(null);
   const [proxyBusy, setProxyBusy] = useState(false);
   const [icons, setIcons] = useState<Record<string, string>>({});
+  const [theme, setTheme] = useState<AppTheme>(() => readStoredTheme());
   const [search, setSearch] = useState('');
   const [tab, setTab] = useState<FilterTab>('all');
   const [folderView, setFolderView] = useState<boolean>(() => {
@@ -93,6 +101,7 @@ export function App() {
   const searchInputRef = useRef<HTMLInputElement>(null);
   const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
   const [hidingAll, setHidingAll] = useState(false);
+  const [stoppingAll, setStoppingAll] = useState(false);
   const [toast, setToast] = useState<{ msg: string; error?: boolean } | null>(null);
 
   const [showScan, setShowScan] = useState(false);
@@ -104,7 +113,10 @@ export function App() {
   const [cliTarget, setCliTarget] = useState<AgentEntry | null>(null);
   const [openFolderId, setOpenFolderId] = useState<string | null>(null);
   const [creatingFolder, setCreatingFolder] = useState(false);
+  const [creatingFolderBusy, setCreatingFolderBusy] = useState(false);
   const [newFolderName, setNewFolderName] = useState('');
+  const folderCoordinatorRef = useRef(createFolderCoordinator());
+  const proxyControllerRef = useRef(createProxyController());
 
   const showNotice = useCallback((msg: string, error = false) => {
     setToast({ msg, error });
@@ -126,19 +138,33 @@ export function App() {
     }
   }, []);
 
+  const runFullConfigMutation = useCallback(
+    async (
+      fn: () => Promise<LauncherConfig>,
+      options?: { authoritativeFolders?: boolean },
+    ) => {
+      const coordinator = folderCoordinatorRef.current;
+      const token = coordinator.captureFullConfigToken();
+      const cfg = await fn();
+      setConfig((prev) => coordinator.mergeFullConfig(prev, cfg, token, options));
+      return cfg;
+    },
+    [],
+  );
+
   const refreshProxyStatus = useCallback(async () => {
-    try {
-      const st = await invoke<ProxyStatus>('get_proxy_status');
-      setProxyStatus(st);
-    } catch {
-      // Ignore transient proxy polling errors
-    }
+    await proxyControllerRef.current.poll(
+      () => invoke<ProxyStatus>('get_proxy_status'),
+      setProxyStatus,
+    );
   }, []);
 
   const loadConfig = useCallback(async () => {
     try {
-      const cfg = await invoke<LauncherConfig>('get_config');
-      setConfig(cfg);
+      await runFullConfigMutation(
+        () => invoke<LauncherConfig>('get_config'),
+        { authoritativeFolders: true },
+      );
       setConfigReady(true);
       void invoke<string | null>('get_config_warning')
         .then(setConfigWarning)
@@ -147,11 +173,26 @@ export function App() {
     } catch (e) {
       showNotice(`加载配置失败: ${String(e)}`, true);
     }
-  }, [refreshStatuses, refreshProxyStatus, showNotice]);
+  }, [refreshStatuses, refreshProxyStatus, runFullConfigMutation, showNotice]);
 
   useEffect(() => {
     void loadConfig();
   }, [loadConfig]);
+
+  useEffect(() => {
+    void applyWindowTheme(theme);
+  }, [theme]);
+
+  const handleCycleTheme = useCallback(() => {
+    setTheme((prev) => {
+      const next = getNextTheme(prev);
+      const meta = APP_THEMES.find((t) => t.id === next);
+      if (meta) {
+        showNotice(`已切换至「${meta.label}」主题`);
+      }
+      return next;
+    });
+  }, [showNotice]);
 
   const agentIconSignature = useMemo(
     () => config.agents.map((a) => `${a.id}:${a.executable_path}:${a.launch_mode}`).join('|'),
@@ -246,11 +287,12 @@ export function App() {
     }
     setAgentBusy(agent.id, true);
     try {
-      const cfg = await invoke<LauncherConfig>('start_agent', {
-        id: agent.id,
-        workingDir: null,
-      });
-      setConfig(cfg);
+      await runFullConfigMutation(() =>
+        invoke<LauncherConfig>('start_agent', {
+          id: agent.id,
+          workingDir: null,
+        }),
+      );
       showNotice(`已启动 ${agent.name}`);
       setTimeout(() => void refreshStatuses(), 600);
     } catch (e) {
@@ -263,11 +305,12 @@ export function App() {
   const handleCliLaunch = async (agent: AgentEntry, dir: string) => {
     setAgentBusy(agent.id, true);
     try {
-      const cfg = await invoke<LauncherConfig>('start_agent', {
-        id: agent.id,
-        workingDir: dir || null,
-      });
-      setConfig(cfg);
+      await runFullConfigMutation(() =>
+        invoke<LauncherConfig>('start_agent', {
+          id: agent.id,
+          workingDir: dir || null,
+        }),
+      );
       showNotice(`已在终端启动 ${agent.name}`);
       setTimeout(() => void refreshStatuses(), 600);
     } finally {
@@ -306,8 +349,7 @@ export function App() {
 
   const handleTogglePin = async (agent: AgentEntry) => {
     try {
-      const cfg = await invoke<LauncherConfig>('toggle_pin', { id: agent.id });
-      setConfig(cfg);
+      await runFullConfigMutation(() => invoke<LauncherConfig>('toggle_pin', { id: agent.id }));
     } catch (e) {
       showNotice(String(e), true);
     }
@@ -325,15 +367,13 @@ export function App() {
     }
   };
 
-  // Left click on icon: start if stopped, otherwise activate & bring to front
+  // Left click on icon: prioritize existing window (restore/activate), start only when stopped & no window
   const handlePrimaryIconClick = (agent: AgentEntry) => {
-    const st = statuses[agent.id];
-    const running = st?.running ?? false;
-    const windowState = st?.window_state ?? 'none';
-    if (!running) {
-      void handleStart(agent);
-    } else if (windowState !== 'none') {
+    const action = resolvePrimaryAction(statuses[agent.id]);
+    if (action === 'restore' || action === 'activate') {
       void handleWindow(agent, true);
+    } else if (action === 'start') {
+      void handleStart(agent);
     } else {
       showNotice(`${agent.name} 正在后台运行（无可激活窗口）`);
     }
@@ -341,11 +381,10 @@ export function App() {
 
   // Right click on icon: hide if visible, restore if hidden
   const handleSecondaryIconClick = (agent: AgentEntry) => {
-    const st = statuses[agent.id];
-    const windowState = st?.window_state ?? 'none';
-    if (windowState === 'visible') {
+    const action = resolveSecondaryAction(statuses[agent.id]);
+    if (action === 'hide') {
       void handleWindow(agent, false);
-    } else if (windowState === 'hidden') {
+    } else if (action === 'restore') {
       void handleWindow(agent, true);
     }
   };
@@ -363,11 +402,48 @@ export function App() {
     }
   };
 
+  const handleStopAll = async () => {
+    const targets = config.agents.filter((a) => statuses[a.id]?.running);
+    if (targets.length === 0) {
+      showNotice('当前没有运行中的软件');
+      return;
+    }
+    setStoppingAll(true);
+    try {
+      const results = await Promise.allSettled(
+        targets.map((a) => invoke('stop_agent', { id: a.id, force: false })),
+      );
+      const okCount = results.filter((r) => r.status === 'fulfilled').length;
+      const failCount = results.length - okCount;
+      if (failCount === 0) {
+        showNotice(`已一键停止全部 ${okCount} 个软件`);
+      } else {
+        showNotice(`已停止 ${okCount} 个软件，${failCount} 个未成功关闭`, true);
+      }
+      setTimeout(() => void refreshStatuses(), 600);
+    } finally {
+      setStoppingAll(false);
+    }
+  };
+
   const handleDelete = async (agent: AgentEntry) => {
     try {
-      const cfg = await invoke<LauncherConfig>('delete_agent', { id: agent.id });
-      setConfig(cfg);
+      const hadPendingFolders = folderCoordinatorRef.current.getPendingCount() > 0;
+      await runFullConfigMutation(
+        () => invoke<LauncherConfig>('delete_agent', { id: agent.id }),
+        { authoritativeFolders: true },
+      );
       showNotice(`已移除 ${agent.name}`);
+      if (hadPendingFolders || folderCoordinatorRef.current.getPendingCount() > 0) {
+        void folderCoordinatorRef.current
+          .waitForIdle()
+          .then(() =>
+            runFullConfigMutation(() => invoke<LauncherConfig>('get_config'), {
+              authoritativeFolders: true,
+            }),
+          )
+          .catch(() => {});
+      }
     } catch (e) {
       showNotice(String(e), true);
     }
@@ -382,118 +458,123 @@ export function App() {
   };
 
   const handleSaveAgent = async (agent: AgentEntry) => {
-    const cfg = await invoke<LauncherConfig>('upsert_agent', { agent });
-    setConfig(cfg);
+    await runFullConfigMutation(() => invoke<LauncherConfig>('upsert_agent', { agent }));
     showNotice(`已保存 ${agent.name}`);
     void refreshStatuses();
     void refreshProxyStatus();
   };
 
-  // Folder persistence helpers
-  const persistFolders = async (nextFolders: AgentFolder[], notice?: string) => {
-    try {
-      const cfg = await invoke<LauncherConfig>('save_folders', { folders: nextFolders });
-      setConfig(cfg);
-      if (notice) showNotice(notice);
-    } catch (e) {
-      showNotice(`保存文件夹失败: ${String(e)}`, true);
-    }
-  };
+  // Atomic folder actions executed serially via apply_folder_action
+  const runFolderAction = useCallback(
+    async (
+      action: FolderAction,
+      successNotice?: string | ((folders: AgentFolder[]) => string),
+    ): Promise<boolean> => {
+      try {
+        const folders = await folderCoordinatorRef.current.enqueue(
+          action,
+          (act) => invoke<AgentFolder[]>('apply_folder_action', { action: act }),
+          (nextFolders) => setConfig((prev) => ({ ...prev, folders: nextFolders })),
+        );
+        if (successNotice) {
+          const msg =
+            typeof successNotice === 'function' ? successNotice(folders) : successNotice;
+          if (msg) showNotice(msg);
+        }
+        return true;
+      } catch (e) {
+        showNotice(`文件夹操作失败: ${String(e)}`, true);
+        return false;
+      }
+    },
+    [showNotice],
+  );
 
   const handleCreateFolder = async () => {
     const name = newFolderName.trim();
-    if (!name) return;
-    const next: AgentFolder[] = [
-      ...config.folders,
-      { id: '', name, agent_ids: [] },
-    ];
-    await persistFolders(next, `已创建文件夹「${name}」`);
-    setNewFolderName('');
-    setCreatingFolder(false);
+    if (!name || creatingFolderBusy) return;
+    setCreatingFolderBusy(true);
+    try {
+      const ok = await runFolderAction({ type: 'create', name }, `已创建文件夹「${name}」`);
+      if (ok) {
+        setNewFolderName('');
+        setCreatingFolder(false);
+      }
+    } finally {
+      setCreatingFolderBusy(false);
+    }
   };
 
   const handleAutoOrganizeFolders = async () => {
-    const buckets = new Map<AgentKind, string[]>();
-    for (const a of config.agents) {
-      const list = buckets.get(a.kind) ?? [];
-      list.push(a.id);
-      buckets.set(a.kind, list);
-    }
-    const next: AgentFolder[] = [];
-    for (const g of GROUP_ORDER) {
-      if (g.key === 'pinned') continue;
-      const ids = buckets.get(g.key);
-      if (ids && ids.length > 0) {
-        next.push({ id: '', name: KIND_FOLDER_LABELS[g.key], agent_ids: ids });
-      }
-    }
-    if (next.length === 0) return;
-    await persistFolders(next, `已按类型整理为 ${next.length} 个文件夹`);
+    await runFolderAction(
+      { type: 'organize' },
+      (folders) => `已按类型整理完成（共 ${folders.length} 个文件夹）`,
+    );
   };
 
   const handleMoveToFolder = (agentId: string, targetFolderId: string | null) => {
-    const next = config.folders.map((f) => {
-      const filtered = f.agent_ids.filter((id) => id !== agentId);
-      if (f.id === targetFolderId) {
-        return { ...f, agent_ids: [...filtered, agentId] };
-      }
-      return { ...f, agent_ids: filtered };
+    void runFolderAction({
+      type: 'move',
+      agent_id: agentId,
+      folder_id: targetFolderId,
     });
-    void persistFolders(next);
   };
 
   const handleDropOnAgent = (draggedId: string, targetId: string) => {
     if (draggedId === targetId) return;
     const targetAgent = config.agents.find((a) => a.id === targetId);
     const folderName = targetAgent ? KIND_FOLDER_LABELS[targetAgent.kind] : '新建分组';
-    const cleaned = config.folders.map((f) => ({
-      ...f,
-      agent_ids: f.agent_ids.filter((id) => id !== draggedId && id !== targetId),
-    }));
-    const next: AgentFolder[] = [
-      ...cleaned,
-      { id: '', name: folderName, agent_ids: [targetId, draggedId] },
-    ];
-    void persistFolders(next, `已合并创建文件夹「${folderName}」`);
+    void runFolderAction(
+      {
+        type: 'merge',
+        target_id: targetId,
+        dragged_id: draggedId,
+        name: folderName,
+      },
+      `已合并创建文件夹「${folderName}」`,
+    );
   };
 
   const handleRenameFolder = (folderId: string, nextName: string) => {
-    const next = config.folders.map((f) => (f.id === folderId ? { ...f, name: nextName } : f));
-    void persistFolders(next, `已重命名为「${nextName}」`);
+    const trimmed = nextName.trim();
+    return runFolderAction(
+      { type: 'rename', folder_id: folderId, name: trimmed },
+      `已重命名为「${trimmed}」`,
+    );
   };
 
-  const handleDissolveFolder = (folderId: string) => {
-    const next = config.folders.filter((f) => f.id !== folderId);
-    void persistFolders(next, '已解散文件夹');
-  };
+  const handleDissolveFolder = (folderId: string) =>
+    runFolderAction({ type: 'dissolve', folder_id: folderId }, '已解散文件夹');
 
   // Proxy handlers
   const handleToggleProxy = async (enable: boolean) => {
-    setProxyBusy(true);
-    try {
-      const st = await invoke<ProxyStatus>('set_system_proxy', { enabled: enable });
-      setProxyStatus(st);
-      showNotice(enable ? `系统代理已开启 (${st.server})` : '系统代理已关闭');
-      void refreshStatuses();
-    } catch (e) {
-      showNotice(String(e), true);
-    } finally {
-      setProxyBusy(false);
-    }
+    await proxyControllerRef.current.runAction(
+      () => invoke<ProxyStatus>('set_system_proxy', { enabled: enable }),
+      setProxyBusy,
+      (st) => {
+        setProxyStatus(st);
+        showNotice(enable ? `系统代理已开启 (${st.server})` : '系统代理已关闭');
+        void refreshStatuses();
+      },
+      (e) => {
+        showNotice(String(e), true);
+      },
+    );
   };
 
   const handleChangeProxyMode = async (mode: 'rule' | 'global' | 'direct') => {
-    setProxyBusy(true);
-    try {
-      const st = await invoke<ProxyStatus>('set_proxy_mode', { mode });
-      setProxyStatus(st);
-      const label = mode === 'rule' ? '规则' : mode === 'global' ? '全局' : '直连';
-      showNotice(`Clash Verge 已切换至「${label}」模式`);
-    } catch (e) {
-      showNotice(String(e), true);
-    } finally {
-      setProxyBusy(false);
-    }
+    await proxyControllerRef.current.runAction(
+      () => invoke<ProxyStatus>('set_proxy_mode', { mode }),
+      setProxyBusy,
+      (st) => {
+        setProxyStatus(st);
+        const label = mode === 'rule' ? '规则' : mode === 'global' ? '全局' : '直连';
+        showNotice(`Clash Verge 已切换至「${label}」模式`);
+      },
+      (e) => {
+        showNotice(String(e), true);
+      },
+    );
   };
 
   const handleOpenVpnApp = () => {
@@ -587,15 +668,27 @@ export function App() {
     [config.folders, openFolderId],
   );
 
+  const runningAgents = useMemo(
+    () => sortAgents(config.agents.filter((a) => statuses[a.id]?.running)),
+    [config.agents, statuses, sortAgents],
+  );
+
+  const totalRunningMemoryMb = useMemo(
+    () => runningAgents.reduce((sum, a) => sum + (statuses[a.id]?.memory_mb ?? 0), 0),
+    [runningAgents, statuses],
+  );
+
   const renderTile = (agent: AgentEntry, draggable = false) => (
-    <AgentTile
+    <SpatialTile
       key={agent.id}
       agent={agent}
       status={statuses[agent.id]}
       icon={getIcon(agent)}
+      selected={false}
       busy={Boolean(busyIds[agent.id])}
       folders={config.folders}
       draggable={draggable}
+      onSelect={() => {}}
       onDropOnAgent={draggable ? handleDropOnAgent : undefined}
       onPrimaryClick={handlePrimaryIconClick}
       onSecondaryClick={handleSecondaryIconClick}
@@ -612,168 +705,145 @@ export function App() {
   );
 
   return (
-    <div className="flex h-screen bg-slate-950 text-slate-100">
-      {/* Slim Left Icon Rail */}
-      <aside className="flex w-13 shrink-0 flex-col items-center justify-between border-r border-slate-800/80 bg-slate-950 py-3.5">
-        <div className="flex flex-col items-center gap-3">
-          <div
-            title={`Agent 启动器${updates.version ? ` v${updates.version}` : ''}`}
-            className="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-600/20 text-indigo-400 ring-1 ring-indigo-500/35"
-          >
-            <Bot className="h-5 w-5" />
-          </div>
+    <div
+      className="spatial-shell relative flex h-screen flex-col overflow-hidden select-none"
+      style={{ boxShadow: 'inset 0 0 0 1px var(--shell-border)' }}
+    >
+      {/* Integrated Frameless TitleBar */}
+      <TitleBar
+        version={updates.version}
+        availableUpdateVersion={updates.available?.version ?? null}
+        configReady={configReady}
+        theme={theme}
+        hideShortcut={config.hide_shortcut}
+        hidingAll={hidingAll}
+        proxyStatus={proxyStatus}
+        proxyBusy={proxyBusy}
+        onCycleTheme={handleCycleTheme}
+        onOpenScan={() => setShowScan(true)}
+        onOpenAdd={() => setEditingAgent(null)}
+        onOpenSettings={() => setShowSettings(true)}
+        onOpenUpdate={updates.openPrompt}
+        onHideAll={() => void handleHideAll()}
+        onToggleProxy={(enable) => void handleToggleProxy(enable)}
+        onChangeProxyMode={(mode) => void handleChangeProxyMode(mode)}
+        onOpenVpnApp={handleOpenVpnApp}
+      />
 
-          <div className="h-px w-6 bg-slate-800" />
-
-          <button
-            type="button"
-            onClick={() => {
-              setTab('all');
-              setSearch('');
+      {/* Hero Spotlight Search */}
+      <div className="relative z-10 mx-auto w-full max-w-2xl shrink-0 px-5 pt-3 pb-2">
+        <div className="spatial-hero-search relative flex items-center rounded-2xl px-3.5 py-2">
+          <Search
+            className="mr-2.5 h-4 w-4 shrink-0"
+            style={{ color: 'var(--text-subtle)' }}
+          />
+          <input
+            ref={searchInputRef}
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape' && search) {
+                e.preventDefault();
+                setSearch('');
+              }
             }}
-            title="启动台"
-            className="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-600/20 text-indigo-300 ring-1 ring-indigo-500/35 transition hover:bg-indigo-600/30"
-          >
-            <LayoutGrid className="h-4.5 w-4.5" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShowScan(true)}
-            title="扫描本机软件"
-            className="flex h-9 w-9 items-center justify-center rounded-xl text-slate-400 transition hover:bg-slate-900 hover:text-indigo-300"
-          >
-            <Radar className="h-4.5 w-4.5" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setEditingAgent(null)}
-            title="手动添加软件"
-            className="flex h-9 w-9 items-center justify-center rounded-xl text-slate-400 transition hover:bg-slate-900 hover:text-indigo-300"
-          >
-            <Plus className="h-4.5 w-4.5" />
-          </button>
-        </div>
-
-        <div className="flex flex-col items-center gap-2">
-          {updates.available && (
+            placeholder="快速检索 Agent 名称、备注、路径或标签..."
+            className="w-full bg-transparent text-sm outline-none placeholder:opacity-60"
+            style={{ color: 'var(--text-primary)' }}
+          />
+          {search ? (
             <button
               type="button"
-              onClick={updates.openPrompt}
-              title={`发现新版 v${updates.available.version}`}
-              className="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-500/20 text-indigo-300 ring-1 ring-indigo-500/40 transition hover:bg-indigo-500/30"
+              onClick={() => setSearch('')}
+              aria-label="清空搜索"
+              className="ml-2 rounded-lg p-1 transition hover:bg-white/10"
+              style={{ color: 'var(--text-muted)' }}
             >
-              <Sparkles className="h-4 w-4" />
+              <X className="h-3.5 w-3.5" />
             </button>
+          ) : (
+            <kbd
+              className="ml-2 shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[10px]"
+              style={{
+                background: 'var(--pill-bg)',
+                border: '1px solid var(--pill-border)',
+                color: 'var(--text-subtle)',
+              }}
+            >
+              Ctrl+K
+            </kbd>
           )}
-          <button
-            type="button"
-            onClick={() => setShowSettings(true)}
-            disabled={!configReady}
-            title="设置、代理与更新"
-            aria-label="设置、代理与更新"
-            className="flex h-9 w-9 items-center justify-center rounded-xl text-slate-400 transition hover:bg-slate-900 hover:text-slate-100 disabled:opacity-50"
-          >
-            <Settings className="h-4.5 w-4.5" />
-          </button>
         </div>
-      </aside>
+      </div>
 
-      {/* Right Main Column */}
-      <div className="flex min-w-0 flex-1 flex-col">
-        {/* Compact Header */}
-        <header className="border-b border-slate-800/80 bg-slate-950/90 px-5 py-3 backdrop-blur">
-          <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
-              <div>
-                <div className="flex items-center gap-2">
-                  <h1 className="text-base font-bold tracking-tight text-slate-100">Agent 启动器</h1>
-                  {updates.version && (
-                    <span className="rounded-md border border-slate-800 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-400">
-                      v{updates.version}
-                    </span>
-                  )}
-                </div>
-                <p className="text-[11px] text-slate-400">
-                  纳管 <span className="font-medium text-slate-200">{config.agents.length}</span> ·{' '}
-                  <span className="font-medium text-emerald-400">{runningCount}</span> 运行中
-                  {busyCount > 0 && (
-                    <>
-                      {' '}
-                      · <span className="font-medium text-amber-300">{busyCount} 忙碌</span>
-                    </>
-                  )}
-                  <span className="hidden sm:inline text-slate-500"> · 左键启动/激活，右键隐藏</span>
-                </p>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="relative">
-                <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
-                <input
-                  ref={searchInputRef}
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Escape' && search) {
-                      e.preventDefault();
-                      setSearch('');
-                    }
-                  }}
-                  placeholder="搜索名称、备注或标签..."
-                  className="w-52 rounded-xl border border-slate-800 bg-slate-900 py-1.5 pr-12 pl-8 text-xs text-slate-100 outline-none transition focus:border-indigo-500"
-                />
-                {!search && (
-                  <kbd className="pointer-events-none absolute top-1/2 right-2 -translate-y-1/2 rounded border border-slate-700/80 bg-slate-800/80 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
-                    Ctrl+K
-                  </kbd>
-                )}
-              </div>
-
-              <ProxyPill
-                status={proxyStatus}
-                busy={proxyBusy}
-                onToggle={(enable) => void handleToggleProxy(enable)}
-                onChangeMode={(mode) => void handleChangeProxyMode(mode)}
-                onOpenVpnApp={handleOpenVpnApp}
-                onOpenSettings={() => setShowSettings(true)}
-              />
-
-              <button
-                type="button"
-                onClick={handleHideAll}
-                disabled={hidingAll}
-                title={
-                  config.hide_shortcut
-                    ? `隐藏全部窗口 (${config.hide_shortcut})`
-                    : '隐藏全部窗口'
-                }
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900 px-2.5 py-2 text-xs text-slate-300 transition hover:border-slate-700 hover:bg-slate-800 disabled:opacity-50"
-              >
-                <EyeOff className="h-3.5 w-3.5" />
-                隐藏全部
-              </button>
-            </div>
+      {/* Config Warning Banner */}
+      {configWarning && (
+        <div className="relative z-10 mx-auto w-full max-w-[1440px] shrink-0 px-5 pb-2">
+          <div
+            role="alert"
+            className="flex items-start gap-2.5 rounded-xl border border-amber-500/35 bg-amber-500/12 px-4 py-2.5 text-xs text-amber-500"
+          >
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+            <p className="flex-1 leading-relaxed break-words">{configWarning}</p>
+            <button
+              type="button"
+              onClick={() => setConfigWarning(null)}
+              aria-label="忽略提示"
+              className="rounded-lg p-1 transition hover:bg-amber-500/20"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
           </div>
+        </div>
+      )}
 
-          {/* Filter Tabs + View Controls */}
-          <div className="mx-auto mt-3 flex max-w-6xl items-center gap-1 overflow-x-auto">
-            {filterTabs.map((t) => (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => setTab(t.id)}
-                className={`shrink-0 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
-                  tab === t.id
-                    ? 'bg-indigo-600/20 text-indigo-300 ring-1 ring-indigo-500/35'
-                    : 'text-slate-400 hover:bg-slate-900 hover:text-slate-200'
-                }`}
-              >
-                {t.label}
-              </button>
-            ))}
+      {/* Asymmetric Bento Two-Column Stage (Plan A: Compact Overview + Wide Launchpad) */}
+      <main className="relative z-10 mx-auto grid min-h-0 w-full max-w-[1440px] flex-1 grid-cols-1 gap-4 px-5 py-2 lg:grid-cols-12">
+        {/* Left Column: Compact Running Overview Strip + Active Queue / Pinned */}
+        <section className="flex min-h-0 flex-col gap-3 lg:col-span-4">
+          <FocusStage
+            runningCount={runningCount}
+            totalMemoryMb={totalRunningMemoryMb}
+            hidingAll={hidingAll}
+            stoppingAll={stoppingAll}
+            onHideAll={() => void handleHideAll()}
+            onStopAll={() => void handleStopAll()}
+          />
+          <ActiveQueuePanel
+            runningAgents={runningAgents}
+            pinnedAgents={pinnedAgents}
+            statuses={statuses}
+            getIcon={getIcon}
+            busyIds={busyIds}
+            onPrimaryClick={handlePrimaryIconClick}
+            onSecondaryClick={handleSecondaryIconClick}
+            onWindow={handleWindow}
+            onRestart={handleRestart}
+            onStop={handleStop}
+          />
+        </section>
+
+        {/* Right Column: Wide Launchpad Matrix + Win11 Folders */}
+        <section className="spatial-bento flex min-h-0 flex-col rounded-[22px] p-4 lg:col-span-8">
+          {/* Filter Tabs & View Controls */}
+          <div className="mb-3 flex flex-wrap items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1">
+              {filterTabs.map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setTab(t.id)}
+                  className={`cursor-pointer rounded-full px-2.5 py-1 text-xs font-medium transition ${
+                    tab === t.id ? 'spatial-pill-active' : 'spatial-pill'
+                  }`}
+                >
+                  {t.label}
+                  {t.id === 'running' && runningCount > 0 && (
+                    <span className="ml-1 font-mono text-[10px] opacity-80">{runningCount}</span>
+                  )}
+                </button>
+              ))}
+            </div>
 
             <div className="ml-auto flex shrink-0 items-center gap-1">
               {tab === 'all' && !search.trim() && (
@@ -784,20 +854,24 @@ export function App() {
                         type="button"
                         onClick={() => setCreatingFolder(true)}
                         title="新建文件夹"
-                        className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs text-slate-400 transition hover:bg-slate-800 hover:text-slate-200"
+                        className="spatial-pill inline-flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-1 text-xs transition"
                       >
                         <FolderPlus className="h-3.5 w-3.5" />
-                        新建
+                        <span>新建</span>
                       </button>
-                      {config.folders.length === 0 && config.agents.length > 0 && (
+                      {ungroupedAgents.length > 0 && (
                         <button
                           type="button"
                           onClick={() => void handleAutoOrganizeFolders()}
-                          title="按软件类型自动创建文件夹"
-                          className="inline-flex items-center gap-1 rounded-lg bg-indigo-500/15 px-2 py-1 text-xs text-indigo-300 transition hover:bg-indigo-500/25"
+                          title={
+                            config.folders.length === 0
+                              ? '按软件类型自动创建文件夹'
+                              : `将 ${ungroupedAgents.length} 个未分组软件按类型归入文件夹，不覆盖现有分组`
+                          }
+                          className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-indigo-500/35 bg-indigo-500/15 px-2.5 py-1 text-xs font-medium text-indigo-400 transition hover:bg-indigo-500/25"
                         >
                           <Wand2 className="h-3.5 w-3.5" />
-                          按类型整理
+                          <span>{config.folders.length === 0 ? '按类型整理' : '整理未分组'}</span>
                         </button>
                       )}
                     </>
@@ -806,10 +880,8 @@ export function App() {
                     type="button"
                     onClick={toggleFolderView}
                     title={folderView ? '切换为紧凑平铺视图' : '切换为文件夹分组视图'}
-                    className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs transition ${
-                      folderView
-                        ? 'bg-slate-800/90 text-indigo-300 hover:bg-slate-800'
-                        : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
+                    className={`inline-flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium transition ${
+                      folderView ? 'spatial-pill-active' : 'spatial-pill'
                     }`}
                   >
                     {folderView ? (
@@ -817,68 +889,49 @@ export function App() {
                     ) : (
                       <LayoutGrid className="h-3.5 w-3.5" />
                     )}
-                    {folderView ? '文件夹' : '平铺'}
+                    <span>{folderView ? '文件夹' : '平铺'}</span>
                   </button>
                 </>
               )}
             </div>
           </div>
-        </header>
 
-        {/* Pinned Quick Dock Bar */}
-        <DockBar
-          agents={pinnedAgents}
-          statuses={statuses}
-          getIcon={getIcon}
-          busyIds={busyIds}
-          onPrimaryClick={handlePrimaryIconClick}
-          onSecondaryClick={handleSecondaryIconClick}
-        />
-
-        {/* Main Content */}
-        <main className="flex-1 overflow-y-auto px-5 py-4">
-          <div className="mx-auto max-w-6xl">
-            {configWarning && (
-              <div
-                role="alert"
-                className="mb-4 flex items-start gap-2.5 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs text-amber-200"
-              >
-                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
-                <p className="flex-1 leading-relaxed break-words">{configWarning}</p>
-                <button
-                  type="button"
-                  onClick={() => setConfigWarning(null)}
-                  aria-label="忽略提示"
-                  className="rounded-lg p-1 text-amber-300/80 transition hover:bg-amber-500/20 hover:text-amber-100"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            )}
-
+          {/* Launchpad Scrollable Grid */}
+          <div className="min-h-0 flex-1 overflow-y-auto pr-1">
             {filteredAgents.length === 0 ? (
-              <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-800 py-16 text-center">
-                <Bot className="h-10 w-10 text-slate-600" />
-                <p className="mt-3 text-sm font-medium text-slate-300">当前筛选下没有软件</p>
-                <p className="mt-1 text-xs text-slate-500">
-                  点击左侧“扫描本机”自动发现，或“手动添加”任意本地程序
+              <div
+                className="flex h-full min-h-[240px] flex-col items-center justify-center rounded-2xl border border-dashed py-12 text-center"
+                style={{ borderColor: 'var(--divider)' }}
+              >
+                <Bot className="h-10 w-10 opacity-40" style={{ color: 'var(--text-subtle)' }} />
+                <p className="mt-3 text-sm font-medium" style={{ color: 'var(--text-secondary)' }}>
+                  当前筛选下没有软件
+                </p>
+                <p className="mt-1 text-xs" style={{ color: 'var(--text-subtle)' }}>
+                  点击顶部“雷达扫描”自动发现，或“添加”任意本地程序
                 </p>
               </div>
             ) : useFolders ? (
-              <div className="space-y-5">
+              <div className="space-y-4">
                 {/* Win11-style Folder Grid */}
                 {config.folders.length > 0 && (
                   <section aria-label="文件夹">
-                    <div className="mb-2.5 flex items-center gap-2">
-                      <h2 className="text-xs font-semibold tracking-wide text-slate-300">
+                    <div className="mb-2 flex items-center gap-2">
+                      <h2
+                        className="text-xs font-semibold tracking-wide"
+                        style={{ color: 'var(--text-secondary)' }}
+                      >
                         文件夹
                       </h2>
-                      <span className="rounded-md bg-slate-800/90 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+                      <span
+                        className="rounded-md px-1.5 py-0.5 font-mono text-[10px]"
+                        style={{ background: 'var(--pill-bg)', color: 'var(--text-muted)' }}
+                      >
                         {config.folders.length}
                       </span>
-                      <div className="h-px flex-1 bg-slate-800/70" />
+                      <div className="h-px flex-1" style={{ background: 'var(--divider)' }} />
                     </div>
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 xl:grid-cols-3">
                       {config.folders.map((folder) => {
                         const members = folder.agent_ids
                           .map((id) => agentMap.get(id))
@@ -901,45 +954,94 @@ export function App() {
                   </section>
                 )}
 
-                {/* Ungrouped Compact Tiles */}
+                {/* Ungrouped 3D Spatial Tiles */}
                 {ungroupedAgents.length > 0 && (
                   <section aria-label="全部应用">
                     {config.folders.length > 0 && (
-                      <div className="mb-2.5 flex items-center gap-2">
-                        <h2 className="text-xs font-semibold tracking-wide text-slate-300">
+                      <div className="mb-2 flex items-center gap-2">
+                        <h2
+                          className="text-xs font-semibold tracking-wide"
+                          style={{ color: 'var(--text-secondary)' }}
+                        >
                           未分组应用
                         </h2>
-                        <span className="rounded-md bg-slate-800/90 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+                        <span
+                          className="rounded-md px-1.5 py-0.5 font-mono text-[10px]"
+                          style={{ background: 'var(--pill-bg)', color: 'var(--text-muted)' }}
+                        >
                           {ungroupedAgents.length}
                         </span>
-                        <span className="text-[11px] text-slate-500">
-                          （可拖拽到文件夹或拖到另一应用上合并建组）
+                        <span
+                          className="hidden text-[11px] sm:inline"
+                          style={{ color: 'var(--text-subtle)' }}
+                        >
+                          拖拽到文件夹或另一应用上合并建组
                         </span>
-                        <div className="h-px flex-1 bg-slate-800/70" />
+                        <div className="h-px flex-1" style={{ background: 'var(--divider)' }} />
                       </div>
                     )}
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+                    <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 xl:grid-cols-4">
                       {ungroupedAgents.map((a) => renderTile(a, true))}
                     </div>
                   </section>
                 )}
               </div>
             ) : (
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 xl:grid-cols-4">
                 {filteredAgents.map((a) => renderTile(a, false))}
               </div>
             )}
           </div>
-        </main>
-      </div>
+        </section>
+      </main>
+
+      {/* Compact Bottom Status & Shortcut Footer */}
+      <footer
+        className="relative z-10 flex h-8 shrink-0 items-center justify-between px-5 text-[11px]"
+        style={{
+          background: 'var(--footer-bg)',
+          borderTop: '1px solid var(--divider)',
+          color: 'var(--text-subtle)',
+        }}
+      >
+        <div className="flex items-center gap-3 overflow-hidden">
+          {config.toggle_shortcut && (
+            <span className="truncate">
+              唤起 <strong className="font-mono opacity-90">{config.toggle_shortcut}</strong>
+            </span>
+          )}
+          {config.hide_shortcut && (
+            <span className="hidden truncate sm:inline">
+              隐藏全部 <strong className="font-mono opacity-90">{config.hide_shortcut}</strong>
+            </span>
+          )}
+          <span className="hidden truncate md:inline">
+            双击唤起/启动 · 悬停卡片或队列一键重启/关闭 · 右键隐藏/恢复
+          </span>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-2">
+          <span>
+            纳管 <strong style={{ color: 'var(--text-secondary)' }}>{config.agents.length}</strong>
+          </span>
+          <span>·</span>
+          <span className="font-medium text-emerald-500">{runningCount} 运行中</span>
+          {busyCount > 0 && (
+            <>
+              <span>·</span>
+              <span className="font-medium text-amber-500">{busyCount} 忙碌</span>
+            </>
+          )}
+        </div>
+      </footer>
 
       {/* Toast */}
       {toast && (
         <div
-          className={`fixed right-5 bottom-5 z-50 rounded-xl border px-4 py-2.5 text-xs font-medium shadow-xl backdrop-blur ${
+          className={`fixed right-5 bottom-11 z-50 rounded-xl border px-4 py-2.5 text-xs font-medium shadow-xl backdrop-blur ${
             toast.error
               ? 'border-rose-500/40 bg-rose-950/90 text-rose-200'
-              : 'border-slate-700 bg-slate-900/95 text-slate-100'
+              : 'theme-modal-surface border-slate-700 bg-slate-900/95 text-slate-100'
           }`}
         >
           {toast.msg}
@@ -949,11 +1051,11 @@ export function App() {
       {/* New Folder Dialog */}
       {creatingFolder && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
           onClick={() => setCreatingFolder(false)}
         >
           <div
-            className="w-full max-w-sm rounded-2xl border border-slate-800 bg-slate-900 p-5 shadow-2xl"
+            className="theme-modal-surface animate-modal-spring w-full max-w-sm rounded-2xl border border-slate-800 bg-slate-900 p-5 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <h3 className="text-sm font-semibold text-slate-100">新建文件夹</h3>
@@ -979,10 +1081,10 @@ export function App() {
               <button
                 type="button"
                 onClick={() => void handleCreateFolder()}
-                disabled={!newFolderName.trim()}
+                disabled={!newFolderName.trim() || creatingFolderBusy}
                 className="rounded-xl bg-indigo-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
               >
-                创建
+                {creatingFolderBusy ? '创建中...' : '创建'}
               </button>
             </div>
           </div>
@@ -1025,13 +1127,15 @@ export function App() {
         <ScanModal
           scanDirs={config.scan_dirs}
           onUpdateScanDirs={async (dirs) => {
-            const cfg = await invoke<LauncherConfig>('update_scan_dirs', { scanDirs: dirs });
-            setConfig(cfg);
+            await runFullConfigMutation(() =>
+              invoke<LauncherConfig>('update_scan_dirs', { scanDirs: dirs }),
+            );
           }}
           onScan={() => invoke<ScanCandidate[]>('scan_system')}
           onImport={async (cands) => {
-            const cfg = await invoke<LauncherConfig>('import_candidates', { candidates: cands });
-            setConfig(cfg);
+            await runFullConfigMutation(() =>
+              invoke<LauncherConfig>('import_candidates', { candidates: cands }),
+            );
             showNotice(`成功导入 ${cands.length} 个软件`);
             void refreshStatuses();
             void refreshProxyStatus();
@@ -1063,6 +1167,8 @@ export function App() {
           currentHideShortcut={config.hide_shortcut}
           currentAutoCheck={config.auto_check_update}
           currentProxyConfig={config.proxy_config}
+          currentTheme={theme}
+          onChangeTheme={setTheme}
           agents={config.agents}
           updates={updates}
           onSaveSettings={async (shortcut, hideShortcut, autostart, autoCheckUpdate, proxyConfig: ProxyConfig) => {
@@ -1072,8 +1178,9 @@ export function App() {
               autostart,
               autoCheckUpdate,
             });
-            const cfg = await invoke<LauncherConfig>('update_proxy_config', { proxyConfig });
-            setConfig(cfg);
+            await runFullConfigMutation(() =>
+              invoke<LauncherConfig>('update_proxy_config', { proxyConfig }),
+            );
             showNotice('已保存启动器与代理设置');
             void refreshProxyStatus();
           }}

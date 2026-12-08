@@ -1,11 +1,249 @@
 @import "tailwindcss";
 
+/* ==========================================================================
+   Spatial Command 2.0 — Two-Theme Design Tokens (mica / light)
+   ========================================================================== */
+
+:root,
+:root[data-theme="mica"] {
+  color-scheme: dark;
+  --shell-bg:
+    radial-gradient(ellipse 75% 55% at 14% 4%, rgba(129, 140, 248, 0.24), transparent 62%),
+    radial-gradient(ellipse 68% 58% at 88% 92%, rgba(56, 189, 248, 0.18), transparent 64%),
+    linear-gradient(145deg, #161d31 0%, #101626 52%, #0d1220 100%);
+  --shell-border: rgba(255, 255, 255, 0.15);
+  --topbar-bg: rgba(18, 24, 41, 0.80);
+  --footer-bg: rgba(13, 18, 32, 0.80);
+
+  --bento-bg: linear-gradient(165deg, rgba(255, 255, 255, 0.088) 0%, rgba(255, 255, 255, 0.036) 100%);
+  --bento-border: rgba(255, 255, 255, 0.13);
+  --bento-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.20);
+
+  --tile-bg: rgba(255, 255, 255, 0.072);
+  --tile-bg-hover: rgba(255, 255, 255, 0.13);
+  --tile-border: rgba(255, 255, 255, 0.12);
+  --tile-border-hover: rgba(255, 255, 255, 0.30);
+  --tile-running-bg: rgba(16, 185, 129, 0.16);
+  --tile-running-border: rgba(110, 231, 183, 0.40);
+  --tile-busy-bg: rgba(245, 158, 11, 0.18);
+  --tile-busy-border: rgba(252, 211, 77, 0.45);
+
+  --input-bg: rgba(255, 255, 255, 0.09);
+  --input-border: rgba(255, 255, 255, 0.18);
+  --input-focus-border: rgba(255, 255, 255, 0.45);
+
+  --pill-bg: rgba(255, 255, 255, 0.09);
+  --pill-hover-bg: rgba(255, 255, 255, 0.16);
+  --pill-border: rgba(255, 255, 255, 0.15);
+  --pill-active-bg: rgba(255, 255, 255, 0.92);
+  --pill-active-text: #0f172a;
+
+  --text-primary: #ffffff;
+  --text-secondary: rgba(241, 245, 249, 0.88);
+  --text-muted: rgba(203, 213, 225, 0.78);
+  --text-subtle: rgba(148, 163, 184, 0.72);
+
+  --surface-overlay: rgba(16, 21, 34, 0.92);
+  --surface-popover: rgba(18, 24, 38, 0.96);
+  --quickbar-bg: rgba(16, 22, 38, 0.95);
+  --quickbar-border: rgba(255, 255, 255, 0.18);
+  --divider: rgba(255, 255, 255, 0.12);
+  --shadow-tile-hover: 0 16px 32px -10px rgba(0, 0, 0, 0.48);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --shell-bg:
+    radial-gradient(ellipse 70% 50% at 12% 0%, rgba(99, 102, 241, 0.14), transparent 60%),
+    radial-gradient(ellipse 65% 55% at 92% 100%, rgba(6, 182, 212, 0.11), transparent 60%),
+    linear-gradient(145deg, #eef2ff 0%, #f8fafc 48%, #f1f5f9 100%);
+  --shell-border: rgba(15, 23, 42, 0.10);
+  --topbar-bg: rgba(255, 255, 255, 0.82);
+  --footer-bg: rgba(255, 255, 255, 0.78);
+
+  --bento-bg: rgba(255, 255, 255, 0.78);
+  --bento-border: rgba(15, 23, 42, 0.08);
+  --bento-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.95);
+
+  --tile-bg: rgba(255, 255, 255, 0.82);
+  --tile-bg-hover: #ffffff;
+  --tile-border: rgba(15, 23, 42, 0.08);
+  --tile-border-hover: rgba(99, 102, 241, 0.35);
+  --tile-running-bg: rgba(236, 253, 245, 0.92);
+  --tile-running-border: rgba(16, 185, 129, 0.38);
+  --tile-busy-bg: rgba(255, 251, 235, 0.95);
+  --tile-busy-border: rgba(245, 158, 11, 0.42);
+
+  --input-bg: rgba(255, 255, 255, 0.84);
+  --input-border: rgba(15, 23, 42, 0.11);
+  --input-focus-border: rgba(99, 102, 241, 0.55);
+
+  --pill-bg: rgba(15, 23, 42, 0.05);
+  --pill-hover-bg: rgba(15, 23, 42, 0.09);
+  --pill-border: rgba(15, 23, 42, 0.09);
+  --pill-active-bg: #0f172a;
+  --pill-active-text: #ffffff;
+
+  --text-primary: #0f172a;
+  --text-secondary: #334155;
+  --text-muted: #475569;
+  --text-subtle: #64748b;
+
+  --surface-overlay: rgba(255, 255, 255, 0.94);
+  --surface-popover: rgba(255, 255, 255, 0.97);
+  --quickbar-bg: rgba(255, 255, 255, 0.96);
+  --quickbar-border: rgba(15, 23, 42, 0.12);
+  --divider: rgba(15, 23, 42, 0.08);
+  --shadow-tile-hover: 0 14px 28px -10px rgba(15, 23, 42, 0.14);
+}
+
 @layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    overflow: hidden;
+  }
+
   body {
-    font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+    font-family: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+    color: var(--text-primary);
+    -webkit-font-smoothing: antialiased;
   }
 }
 
+/* Spatial Shell & Bento Surfaces */
+.spatial-shell {
+  background: var(--shell-bg);
+  color: var(--text-primary);
+}
+
+.spatial-bento {
+  background: var(--bento-bg);
+  border: 1px solid var(--bento-border);
+  box-shadow: var(--bento-highlight);
+}
+
+:root[data-vibrancy="native"] .spatial-bento {
+  backdrop-filter: blur(18px) saturate(140%);
+}
+
+.spatial-hero-search {
+  background: var(--input-bg);
+  border: 1px solid var(--input-border);
+  box-shadow: var(--bento-highlight);
+  transition: border-color 0.2s ease, box-shadow 0.2s ease, background 0.2s ease;
+}
+.spatial-hero-search:focus-within {
+  border-color: var(--input-focus-border);
+  box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.16), var(--bento-highlight);
+}
+
+.spatial-tile {
+  background: var(--tile-bg);
+  border: 1px solid var(--tile-border);
+  box-shadow: var(--bento-highlight);
+  transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.16s ease, box-shadow 0.2s ease, background 0.16s ease;
+}
+.spatial-tile:hover {
+  transform: translateY(-2px);
+  background: var(--tile-bg-hover);
+  border-color: var(--tile-border-hover);
+  box-shadow: var(--shadow-tile-hover), var(--bento-highlight);
+}
+.spatial-tile[data-state="running"] {
+  background: var(--tile-running-bg);
+  border-color: var(--tile-running-border);
+}
+.spatial-tile[data-state="busy"] {
+  background: var(--tile-busy-bg);
+  border-color: var(--tile-busy-border);
+}
+
+.spatial-pill {
+  background: var(--pill-bg);
+  border: 1px solid var(--pill-border);
+  color: var(--text-secondary);
+}
+.spatial-pill:hover {
+  background: var(--pill-hover-bg);
+  color: var(--text-primary);
+}
+
+.spatial-pill-active {
+  background: var(--pill-active-bg);
+  color: var(--pill-active-text);
+  border: 1px solid transparent;
+}
+
+/* Equalizer Activity Bars */
+@keyframes eq-wave {
+  0%, 100% { transform: scaleY(0.32); }
+  50% { transform: scaleY(1); }
+}
+.eq-bar {
+  transform-origin: bottom;
+  animation: eq-wave 1.1s ease-in-out infinite;
+}
+
+/* Modal Spring Entrance */
+@keyframes modal-spring-in {
+  0% { opacity: 0; transform: scale(0.95) translateY(6px); }
+  100% { opacity: 1; transform: scale(1) translateY(0); }
+}
+.animate-modal-spring {
+  animation: modal-spring-in 0.2s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* Light theme compatibility overrides for secondary modals */
+:root[data-theme="light"] .theme-modal-surface {
+  background: var(--surface-overlay) !important;
+  border-color: rgba(15, 23, 42, 0.12) !important;
+  color: #0f172a !important;
+}
+:root[data-theme="light"] .theme-modal-surface .text-slate-100,
+:root[data-theme="light"] .theme-modal-surface .text-slate-200 {
+  color: #0f172a !important;
+}
+:root[data-theme="light"] .theme-modal-surface .text-slate-300 {
+  color: #334155 !important;
+}
+:root[data-theme="light"] .theme-modal-surface .text-slate-400,
+:root[data-theme="light"] .theme-modal-surface .text-slate-500 {
+  color: #64748b !important;
+}
+:root[data-theme="light"] .theme-modal-surface .bg-slate-900,
+:root[data-theme="light"] .theme-modal-surface .bg-slate-950,
+:root[data-theme="light"] .theme-modal-surface .bg-slate-900\/80,
+:root[data-theme="light"] .theme-modal-surface .bg-slate-950\/60,
+:root[data-theme="light"] .theme-modal-surface .bg-slate-950\/70,
+:root[data-theme="light"] .theme-modal-surface .bg-slate-950\/80,
+:root[data-theme="light"] .theme-modal-surface .bg-slate-900\/70,
+:root[data-theme="light"] .theme-modal-surface .bg-slate-900\/60 {
+  background-color: rgba(241, 245, 249, 0.9) !important;
+}
+:root[data-theme="light"] .theme-modal-surface .bg-slate-800,
+:root[data-theme="light"] .theme-modal-surface .bg-slate-800\/80,
+:root[data-theme="light"] .theme-modal-surface .bg-slate-800\/90 {
+  background-color: rgba(226, 232, 240, 0.85) !important;
+}
+:root[data-theme="light"] .theme-modal-surface .border-slate-800,
+:root[data-theme="light"] .theme-modal-surface .border-slate-700,
+:root[data-theme="light"] .theme-modal-surface .border-slate-800\/80 {
+  border-color: rgba(15, 23, 42, 0.12) !important;
+}
+:root[data-theme="light"] .theme-modal-surface input,
+:root[data-theme="light"] .theme-modal-surface select,
+:root[data-theme="light"] .theme-modal-surface textarea {
+  background-color: #ffffff !important;
+  color: #0f172a !important;
+  border-color: rgba(15, 23, 42, 0.15) !important;
+}
+
+/* Custom Subtle Scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;

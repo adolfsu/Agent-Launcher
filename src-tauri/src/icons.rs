@@ -27,6 +27,12 @@ use windows_sys::Win32::{
 
 const PNG_PREFIX: &str = "data:image/png;base64,";
 const MAX_PNG_BYTES: u64 = 512 * 1024;
+const MAX_LOGO_PIXELS: usize = 1024 * 1024;
+
+fn logo_buffer_size(w: usize, h: usize) -> Option<usize> {
+    let pixels = w.checked_mul(h)?;
+    (pixels > 0 && pixels <= MAX_LOGO_PIXELS).then(|| pixels * 4)
+}
 
 #[derive(Clone, Default)]
 pub struct IconCache {
@@ -353,22 +359,27 @@ fn resolve_logo(root: &Path, logo: &str) -> Option<String> {
         if png.len() > MAX_PNG_BYTES as usize || !png.starts_with(b"\x89PNG\r\n\x1a\n") {
             return None;
         }
-        png::Decoder::new(png.as_slice()).read_info().ok()?;
-        let trimmed = trim_transparent_png(&png).unwrap_or(png);
+        let trimmed = trim_transparent_png(&png)?;
         Some(data_url(&trimmed))
     })
 }
 
 /// Trims excessive transparent padding (common in Windows Appx tile logos such as Codex)
 /// so the visible icon fills the avatar nicely with a small balanced margin.
-fn trim_transparent_png(raw: &[u8]) -> Option<Vec<u8>> {
+fn trim_transparent_png(raw: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
+    use std::borrow::Cow;
     let mut decoder = png::Decoder::new(raw);
+    let header = decoder.read_header_info().ok()?;
+    let budget = logo_buffer_size(header.width as usize, header.height as usize)?;
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
+    if reader.output_buffer_size() > budget {
+        return None;
+    }
     let mut buf = vec![0; reader.output_buffer_size()];
     let info = reader.next_frame(&mut buf).ok()?;
     if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
-        return None;
+        return Some(Cow::Borrowed(raw));
     }
     let w = info.width as usize;
     let h = info.height as usize;
@@ -390,7 +401,7 @@ fn trim_transparent_png(raw: &[u8]) -> Option<Vec<u8>> {
         }
     }
     if min_x > max_x || min_y > max_y {
-        return None;
+        return Some(Cow::Borrowed(raw));
     }
 
     let content_w = max_x - min_x + 1;
@@ -399,12 +410,15 @@ fn trim_transparent_png(raw: &[u8]) -> Option<Vec<u8>> {
     let orig_side = w.max(h);
     // Only re-encode when transparent padding wastes a noticeable portion of the canvas.
     if content_side * 100 >= orig_side * 78 {
-        return None;
+        return Some(Cow::Borrowed(raw));
     }
 
     let pad = (content_side / 16).max(2);
     let out_side = content_side + pad * 2;
-    let mut out = vec![0u8; out_side * out_side * 4];
+    let Some(size) = logo_buffer_size(out_side, out_side) else {
+        return Some(Cow::Borrowed(raw));
+    };
+    let mut out = vec![0u8; size];
     let offset_x = (out_side - content_w) / 2;
     let offset_y = (out_side - content_h) / 2;
 
@@ -424,7 +438,11 @@ fn trim_transparent_png(raw: &[u8]) -> Option<Vec<u8>> {
         writer.write_image_data(&out).ok()?;
         writer.finish().ok()?;
     }
-    Some(encoded)
+    if encoded.len() > MAX_PNG_BYTES as usize {
+        Some(Cow::Borrowed(raw))
+    } else {
+        Some(Cow::Owned(encoded))
+    }
 }
 
 #[cfg(test)]
@@ -434,6 +452,45 @@ mod tests {
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS, GR_USEROBJECTS,
     };
+
+    #[test]
+    fn logo_decode_and_square_crop_have_independent_pixel_limits() {
+        fn encoded(w: u32, h: u32, opaque: usize) -> Vec<u8> {
+            let mut raw = vec![0u8; w as usize * h as usize * 4];
+            for px in raw.chunks_exact_mut(4).take(opaque) {
+                px[3] = 255;
+            }
+            let mut result = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut result, w, h);
+                encoder.set_color(png::ColorType::Rgba);
+                encoder.set_depth(png::BitDepth::Eight);
+                encoder
+                    .write_header()
+                    .unwrap()
+                    .write_image_data(&raw)
+                    .unwrap();
+            }
+            result
+        }
+        assert!(logo_buffer_size(usize::MAX, 2).is_none());
+        let oversized = encoded(1025, 1024, 0);
+        assert!(oversized.len() <= MAX_PNG_BYTES as usize);
+        assert!(trim_transparent_png(&oversized).is_none());
+        let narrow = encoded(4000, 1, 2000);
+        assert!(matches!(
+            trim_transparent_png(&narrow),
+            Some(std::borrow::Cow::Borrowed(_))
+        ));
+        let normal = encoded(32, 32, 4);
+        let trimmed = trim_transparent_png(&normal).unwrap();
+        let (w, h) = png::Decoder::new(trimmed.as_ref())
+            .read_info()
+            .unwrap()
+            .info()
+            .size();
+        assert_eq!((w, h), (8, 8));
+    }
 
     fn exe_path() -> PathBuf {
         PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("explorer.exe")
@@ -552,6 +609,28 @@ mod tests {
 
     #[test]
     fn extract_icon_from_system_exe() {
+        const CHILD: &str = "AGENT_LAUNCHER_ICON_HANDLE_TEST_CHILD";
+        const COMPLETED: &str = "icon handle checks completed";
+        // GetGuiResources counts every test thread in the process, including window tests.
+        if std::env::var_os(CHILD).as_deref() != Some(OsStr::new("1")) {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "icons::tests::extract_icon_from_system_exe",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .expect("run isolated icon handle test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains(COMPLETED),
+                "isolated icon handle test: {}\n{stdout}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
         let exe = exe_path();
         let (w, h, rgba) =
             decode_rgba(&extract_exe_icon(&exe).expect("Explorer has an embedded icon"));
@@ -561,9 +640,9 @@ mod tests {
         for _ in 0..24 {
             assert!(extract_exe_icon(&exe).is_some());
         }
-        // Allow transient handles used by another parallel test, not one leak per extraction.
         assert!(handles(GR_GDIOBJECTS) <= baseline.0 + 5);
         assert!(handles(GR_USEROBJECTS) <= baseline.1 + 5);
+        println!("{COMPLETED}");
     }
 
     #[test]

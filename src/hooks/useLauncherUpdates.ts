@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { type Dispatch, type SetStateAction, useCallback, useEffect, useRef, useState } from 'react';
 import type {
   LauncherConfig,
   UpdateCheckResult,
@@ -11,7 +11,7 @@ import type {
 export function useLauncherUpdates(
   config: LauncherConfig,
   ready: boolean,
-  setConfig: (c: LauncherConfig) => void,
+  setConfig: Dispatch<SetStateAction<LauncherConfig>>,
 ) {
   const [version, setVersion] = useState('');
   const [available, setAvailable] = useState<UpdateInfo | null>(null);
@@ -151,9 +151,10 @@ export function useLauncherUpdates(
     setBusy('skip');
     setError('');
     try {
-      setConfig(
-        await invoke<LauncherConfig>('set_skipped_version', { version: actionable.version }),
-      );
+      const updated = await invoke<LauncherConfig>('set_skipped_version', {
+        version: actionable.version,
+      });
+      setConfig((prev) => ({ ...updated, folders: prev.folders }));
       setShowSkipped(false);
       setPromptOpen(false);
       pendingAutoPrompt.current = false;

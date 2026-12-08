@@ -17,6 +17,7 @@ import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { AgentEntry, AgentFolder, AgentStatus } from '../types/agent';
 import { getAgentVisualTheme } from '../utils/agentVisuals';
+import { getTileIconTitle } from '../utils/windowActions';
 import { AgentIconAvatar } from './AgentIconAvatar';
 
 interface AgentTileProps {
@@ -119,13 +120,7 @@ export function AgentTile({
     };
   }, [menuOpen]);
 
-  const iconTitle = !running
-    ? `左键启动 ${agent.name}`
-    : windowState === 'visible'
-      ? `左键激活 ${agent.name} · 右键隐藏窗口`
-      : windowState === 'hidden'
-        ? `左键恢复显示 ${agent.name}`
-        : `${agent.name}（后台运行中）`;
+  const iconTitle = getTileIconTitle(agent, status);
 
   const metricsHint = running
     ? [
@@ -196,7 +191,7 @@ export function AgentTile({
         </button>
 
         {/* Quick Hide Overlay on Hover when window is visible */}
-        {running && windowState === 'visible' && (
+        {windowState === 'visible' && (
           <button
             type="button"
             disabled={busy}
@@ -257,7 +252,9 @@ export function AgentTile({
                   : `空闲 · ${status?.memory_mb ?? 0}M`
               : windowState === 'hidden'
                 ? '窗口已隐藏'
-                : '未启动'}
+                : windowState === 'visible'
+                  ? '窗口已打开'
+                  : '未启动'}
           </span>
 
           {/* Compact Icon Action Bar */}
@@ -267,7 +264,8 @@ export function AgentTile({
                 type="button"
                 disabled={busy}
                 onClick={() => onStart(agent)}
-                title="启动"
+                title={windowState !== 'none' ? '启动新实例' : '启动'}
+                aria-label={windowState !== 'none' ? `启动新实例 ${agent.name}` : `启动 ${agent.name}`}
                 className="rounded-lg p-1 text-slate-400 transition hover:bg-indigo-600/25 hover:text-indigo-300 disabled:opacity-40"
               >
                 <Play className="h-3.5 w-3.5 fill-current" />
@@ -332,14 +330,15 @@ export function AgentTile({
                     }}
                     className="fixed z-50 max-h-[75vh] w-44 overflow-y-auto rounded-xl border border-slate-700/90 bg-slate-900/98 p-1.5 text-xs shadow-2xl backdrop-blur"
                   >
-                  {running && windowState !== 'none' && (
+                  {windowState !== 'none' && (
                     <button
                       type="button"
+                      disabled={busy}
                       onClick={() => {
                         setMenuOpen(false);
                         onWindow(agent, windowState !== 'visible');
                       }}
-                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-slate-200 hover:bg-slate-800"
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-slate-200 hover:bg-slate-800 disabled:opacity-40"
                     >
                       {windowState === 'visible' ? (
                         <>
@@ -349,9 +348,24 @@ export function AgentTile({
                       ) : (
                         <>
                           <Eye className="h-3.5 w-3.5 text-indigo-400" />
-                          激活窗口
+                          恢复原窗口
                         </>
                       )}
+                    </button>
+                  )}
+
+                  {!running && windowState !== 'none' && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onStart(agent);
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+                    >
+                      <Play className="h-3.5 w-3.5 text-indigo-400" />
+                      启动新实例
                     </button>
                   )}
 

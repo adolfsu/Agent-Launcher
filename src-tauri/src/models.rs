@@ -20,7 +20,7 @@ pub enum LaunchMode {
     Command,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentEntry {
     pub id: String,
     pub name: String,

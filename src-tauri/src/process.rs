@@ -340,10 +340,8 @@ pub struct StatusMonitor {
 
 impl Default for StatusMonitor {
     fn default() -> Self {
-        let mut sys = System::new();
-        sys.refresh_processes(ProcessesToUpdate::All, true);
         Self {
-            sys,
+            sys: System::new(),
             history: HashMap::new(),
         }
     }

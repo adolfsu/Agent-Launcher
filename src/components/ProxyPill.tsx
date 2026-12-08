@@ -76,10 +76,10 @@ export function ProxyPill({
   return (
     <div className="relative" ref={triggerRef}>
       <div
-        className={`inline-flex items-center overflow-hidden rounded-xl border text-xs font-medium transition ${
+        className={`inline-flex items-center overflow-hidden rounded-full border text-xs font-medium transition ${
           enabled
-            ? 'border-cyan-500/45 bg-cyan-500/15 text-cyan-200'
-            : 'border-slate-700/90 bg-slate-900 text-slate-300'
+            ? 'border-cyan-500/45 bg-cyan-500/15 text-cyan-500'
+            : 'spatial-pill'
         }`}
       >
         <button
@@ -91,16 +91,16 @@ export function ProxyPill({
               ? `系统代理已开启 (${status?.server ?? ''})，点击关闭`
               : `系统代理已关闭，点击开启${status?.vpn_agent_name ? `（自动检测 ${status.vpn_agent_name}）` : ''}`
           }
-          className="inline-flex items-center gap-1.5 px-2.5 py-2 transition hover:bg-white/5 disabled:opacity-50"
+          className="inline-flex cursor-pointer items-center gap-1.5 px-2.5 py-1 transition hover:bg-white/5 disabled:opacity-50"
         >
           {enabled ? (
-            <Shield className="h-3.5 w-3.5 text-cyan-300" />
+            <Shield className="h-3.5 w-3.5 text-cyan-500" />
           ) : (
-            <ShieldOff className="h-3.5 w-3.5 text-slate-500" />
+            <ShieldOff className="h-3.5 w-3.5 opacity-60" />
           )}
           <span>{enabled ? '代理已开' : '代理已关'}</span>
           {enabled && modeLabel && (
-            <span className="rounded bg-cyan-500/20 px-1.5 py-0.5 text-[10px] text-cyan-200">
+            <span className="rounded bg-cyan-500/20 px-1.5 py-0.5 text-[10px] font-semibold">
               {modeLabel}
             </span>
           )}
@@ -113,7 +113,8 @@ export function ProxyPill({
             setOpen((v) => !v);
           }}
           title="代理模式与 Clash Verge 控制"
-          className="border-l border-white/10 px-1.5 py-2 transition hover:bg-white/10"
+          className="cursor-pointer border-l px-1.5 py-1 transition hover:bg-white/10"
+          style={{ borderColor: 'var(--divider)' }}
         >
           <ChevronDown className="h-3.5 w-3.5" />
         </button>
@@ -124,7 +125,7 @@ export function ProxyPill({
           <div
             ref={menuRef}
             style={{ top: menuPos.top, right: menuPos.right }}
-            className="fixed z-50 w-64 rounded-2xl border border-slate-700/90 bg-slate-900/98 p-3 text-xs shadow-2xl backdrop-blur"
+            className="theme-modal-surface animate-modal-spring fixed z-50 w-64 rounded-2xl border border-slate-700/90 bg-slate-900/98 p-3 text-xs shadow-2xl backdrop-blur"
           >
             <div className="flex items-center justify-between border-b border-slate-800 pb-2">
               <div>

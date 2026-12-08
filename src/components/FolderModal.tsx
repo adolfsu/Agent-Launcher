@@ -12,8 +12,8 @@ interface FolderModalProps {
   getIcon: (agent: AgentEntry) => { src: string; inherited: boolean } | null;
   busyIds: Record<string, boolean>;
   onClose: () => void;
-  onRename: (folderId: string, nextName: string) => void;
-  onDissolve: (folderId: string) => void;
+  onRename: (folderId: string, nextName: string) => Promise<boolean> | boolean | void;
+  onDissolve: (folderId: string) => Promise<boolean> | boolean | void;
   onMoveToFolder: (agentId: string, folderId: string | null) => void;
   onPrimaryClick: (agent: AgentEntry) => void;
   onSecondaryClick: (agent: AgentEntry) => void;
@@ -52,16 +52,41 @@ export function FolderModal({
 }: FolderModalProps) {
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState(folder.name);
+  const [renaming, setRenaming] = useState(false);
+  const [dissolving, setDissolving] = useState(false);
   const [addingOpen, setAddingOpen] = useState(false);
 
-  const commitRename = () => {
+  const commitRename = async () => {
+    if (renaming) return;
     const trimmed = nameDraft.trim();
-    if (trimmed && trimmed !== folder.name) {
-      onRename(folder.id, trimmed);
-    } else {
+    if (!trimmed) return;
+    if (trimmed === folder.name) {
       setNameDraft(folder.name);
+      setEditingName(false);
+      return;
     }
-    setEditingName(false);
+    setRenaming(true);
+    try {
+      const ok = await onRename(folder.id, trimmed);
+      if (ok !== false) {
+        setEditingName(false);
+      }
+    } finally {
+      setRenaming(false);
+    }
+  };
+
+  const handleDissolve = async () => {
+    if (dissolving) return;
+    setDissolving(true);
+    try {
+      const ok = await onDissolve(folder.id);
+      if (ok !== false) {
+        onClose();
+      }
+    } finally {
+      setDissolving(false);
+    }
   };
 
   return (
@@ -70,7 +95,7 @@ export function FolderModal({
       onClick={onClose}
     >
       <div
-        className="flex max-h-[82vh] w-full max-w-4xl flex-col rounded-3xl border border-slate-700/80 bg-slate-900/95 shadow-2xl backdrop-blur"
+        className="theme-modal-surface animate-modal-spring flex max-h-[82vh] w-full max-w-4xl flex-col rounded-3xl border border-slate-700/80 bg-slate-900/95 shadow-2xl backdrop-blur"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -87,18 +112,20 @@ export function FolderModal({
                   value={nameDraft}
                   onChange={(e) => setNameDraft(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter') commitRename();
-                    if (e.key === 'Escape') {
+                    if (e.key === 'Enter') void commitRename();
+                    if (e.key === 'Escape' && !renaming) {
                       setNameDraft(folder.name);
                       setEditingName(false);
                     }
                   }}
-                  className="rounded-lg border border-indigo-500 bg-slate-950 px-2.5 py-1 text-sm font-semibold text-slate-100 outline-none"
+                  disabled={renaming}
+                  className="rounded-lg border border-indigo-500 bg-slate-950 px-2.5 py-1 text-sm font-semibold text-slate-100 outline-none disabled:opacity-60"
                 />
                 <button
                   type="button"
-                  onClick={commitRename}
-                  className="rounded-lg bg-indigo-600 p-1.5 text-white hover:bg-indigo-500"
+                  disabled={renaming || !nameDraft.trim()}
+                  onClick={() => void commitRename()}
+                  className="rounded-lg bg-indigo-600 p-1.5 text-white hover:bg-indigo-500 disabled:opacity-50"
                 >
                   <Check className="h-3.5 w-3.5" />
                 </button>
@@ -137,12 +164,10 @@ export function FolderModal({
             )}
             <button
               type="button"
-              onClick={() => {
-                onDissolve(folder.id);
-                onClose();
-              }}
+              disabled={dissolving}
+              onClick={() => void handleDissolve()}
               title="解散文件夹（不会删除里面的软件）"
-              className="inline-flex items-center gap-1 rounded-xl border border-slate-800 px-2.5 py-1.5 text-xs text-slate-400 transition hover:border-rose-500/40 hover:bg-rose-500/10 hover:text-rose-300"
+              className="inline-flex items-center gap-1 rounded-xl border border-slate-800 px-2.5 py-1.5 text-xs text-slate-400 transition hover:border-rose-500/40 hover:bg-rose-500/10 hover:text-rose-300 disabled:opacity-50"
             >
               <Trash2 className="h-3.5 w-3.5" />
               解散

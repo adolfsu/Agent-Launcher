@@ -1,3 +1,4 @@
+mod folders;
 mod icons;
 mod models;
 mod process;
@@ -5,6 +6,7 @@ mod proxy;
 mod registry;
 mod replacement;
 mod scanner;
+mod status;
 mod storage;
 mod updater;
 mod windows;
@@ -30,7 +32,8 @@ struct AppState {
     backup_failed: bool,
     // Cover both selecting the entries and changing their windows (including deletion).
     window_actions: Mutex<()>,
-    status_monitor: Mutex<process::StatusMonitor>,
+    status_monitor: status::StatusSampler,
+    proxy_switch: tokio::sync::Mutex<()>,
 }
 
 impl AppState {
@@ -45,9 +48,19 @@ impl AppState {
     }
 
     fn change(&self, edit: impl FnOnce(&mut LauncherConfig)) -> Result<LauncherConfig, String> {
+        self.try_change(|next| {
+            edit(next);
+            Ok(())
+        })
+    }
+
+    fn try_change(
+        &self,
+        edit: impl FnOnce(&mut LauncherConfig) -> Result<(), String>,
+    ) -> Result<LauncherConfig, String> {
         let mut cfg = self.config.lock().unwrap();
         let mut next = cfg.clone();
-        edit(&mut next);
+        edit(&mut next)?;
         self.save(&next)?;
         *cfg = next.clone();
         Ok(next)
@@ -158,15 +171,9 @@ async fn get_agent_icons(
 }
 
 #[tauri::command]
-fn get_statuses(state: State<AppState>) -> Vec<AgentStatus> {
-    let cfg = state.config.lock().unwrap().clone();
-    let mut statuses = state
-        .status_monitor
-        .lock()
-        .unwrap()
-        .sample_statuses(&cfg.agents);
-    windows::fill_states(&cfg.agents, &mut statuses);
-    statuses
+async fn get_statuses(state: State<'_, AppState>) -> Result<Vec<AgentStatus>, String> {
+    let agents = state.config.lock().unwrap().agents.clone();
+    state.status_monitor.get(agents).await
 }
 
 #[tauri::command]
@@ -797,6 +804,16 @@ async fn restart_agent(
 }
 
 #[tauri::command]
+fn apply_folder_action(
+    state: State<AppState>,
+    action: folders::FolderAction,
+) -> Result<Vec<AgentFolder>, String> {
+    state
+        .try_change(|cfg| folders::apply(cfg, action))
+        .map(|cfg| cfg.folders)
+}
+
+#[tauri::command]
 fn save_folders(
     state: State<AppState>,
     folders: Vec<AgentFolder>,
@@ -830,7 +847,8 @@ fn update_proxy_config(
     proxy_config: ProxyConfig,
 ) -> Result<LauncherConfig, String> {
     state.change(|cfg| {
-        let normalize = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let normalize =
+            |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         let server = proxy_config.proxy_server.trim();
         cfg.proxy_config = ProxyConfig {
             vpn_agent_id: normalize(proxy_config.vpn_agent_id),
@@ -859,6 +877,7 @@ async fn set_system_proxy(
     state: State<'_, AppState>,
     enabled: bool,
 ) -> Result<ProxyStatus, String> {
+    let _switch = state.proxy_switch.lock().await;
     let (agents, proxy_cfg) = {
         let cfg = state.config.lock().unwrap();
         (cfg.agents.clone(), cfg.proxy_config.clone())
@@ -887,6 +906,39 @@ fn open_agent_folder(state: State<AppState>, id: String) -> Result<(), String> {
             .ok_or_else(|| "未找到该 Agent".to_string())?
     };
     process::open_in_explorer(&agent.executable_path)
+}
+
+#[tauri::command]
+fn set_window_theme(window: tauri::WebviewWindow, theme: String) -> Result<bool, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use tauri::window::Color;
+        use window_vibrancy::{clear_acrylic, clear_mica};
+
+        // Ensure legacy DWM Acrylic/Mica backdrops stay disabled: on Windows 10,
+        // SetWindowCompositionAttribute(ACCENT_ENABLE_ACRYLICBLURBEHIND) paints the
+        // invisible 7px resize border and causes severe DWM drag/resize lag.
+        let _ = clear_mica(&window);
+        let _ = clear_acrylic(&window);
+
+        match theme.as_str() {
+            "light" => {
+                let _ = window.set_theme(Some(tauri::Theme::Light));
+                let _ = window.set_background_color(Some(Color(244, 247, 252, 255)));
+            }
+            _ => {
+                let _ = window.set_theme(Some(tauri::Theme::Dark));
+                let _ = window.set_background_color(Some(Color(16, 22, 38, 255)));
+            }
+        }
+        Ok(false)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, theme);
+        Ok(false)
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -941,7 +993,8 @@ pub fn run() {
             config_warning: loaded.warning,
             backup_failed: loaded.backup_failed,
             window_actions: Mutex::new(()),
-            status_monitor: Mutex::new(process::StatusMonitor::default()),
+            status_monitor: status::StatusSampler::default(),
+            proxy_switch: tokio::sync::Mutex::new(()),
         })
         .setup(move |app| {
             let mut logger = tauri_plugin_log::Builder::default().level(log::LevelFilter::Info);
@@ -1042,10 +1095,12 @@ pub fn run() {
             restart_agent,
             open_agent_folder,
             save_folders,
+            apply_folder_action,
             update_proxy_config,
             get_proxy_status,
             set_system_proxy,
-            set_proxy_mode
+            set_proxy_mode,
+            set_window_theme
         ])
         .run(tauri::generate_context!())
         .expect("error while building tauri application");
