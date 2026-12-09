@@ -9,6 +9,7 @@ import {
   Play,
   Plus,
   RotateCw,
+  ShieldCheck,
   Skull,
   Square,
   Trash2,
@@ -25,6 +26,7 @@ interface AgentTileProps {
   status?: AgentStatus;
   icon?: { src: string; inherited: boolean } | null;
   busy?: boolean;
+  whitelisted?: boolean;
   folders: AgentFolder[];
   currentFolderId?: string | null;
   draggable?: boolean;
@@ -37,6 +39,7 @@ interface AgentTileProps {
   onRestart: (agent: AgentEntry) => void;
   onWindow: (agent: AgentEntry, show: boolean) => void;
   onTogglePin: (agent: AgentEntry) => void;
+  onToggleWhitelist?: (agent: AgentEntry) => void;
   onEdit: (agent: AgentEntry) => void;
   onDelete: (agent: AgentEntry) => void;
   onOpenFolder: (agent: AgentEntry) => void;
@@ -48,6 +51,7 @@ export function AgentTile({
   status,
   icon = null,
   busy = false,
+  whitelisted = false,
   folders,
   currentFolderId = null,
   draggable = false,
@@ -60,6 +64,7 @@ export function AgentTile({
   onRestart,
   onWindow,
   onTogglePin,
+  onToggleWhitelist,
   onEdit,
   onDelete,
   onOpenFolder,
@@ -380,6 +385,23 @@ export function AgentTile({
                     <Pin className="h-3.5 w-3.5 text-indigo-400" />
                     {agent.pinned ? '从顶部常用移除' : '固定到顶部常用'}
                   </button>
+
+                  {onToggleWhitelist && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onToggleWhitelist(agent);
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-slate-200 hover:bg-slate-800"
+                    >
+                      <ShieldCheck
+                        className="h-3.5 w-3.5"
+                        style={{ color: 'var(--status-running)' }}
+                      />
+                      {whitelisted ? '移出停空闲白名单' : '加入停空闲白名单'}
+                    </button>
+                  )}
 
                   {onMoveToFolder && folders.length > 0 && (
                     <div className="my-1 border-t border-slate-800 pt-1">

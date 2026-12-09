@@ -79,11 +79,18 @@ export function ProxyPill({
   return (
     <div className="relative" ref={triggerRef}>
       <div
-        className={`inline-flex items-center overflow-hidden rounded-full border text-xs font-medium transition ${
-          enabled
-            ? 'border-cyan-500/45 bg-cyan-500/15 text-cyan-500'
-            : 'spatial-pill'
+        className={`inline-flex items-center overflow-hidden rounded-full border text-xs font-medium backdrop-blur-md transition ${
+          enabled ? '' : 'spatial-pill'
         }`}
+        style={
+          enabled
+            ? {
+                background: 'var(--status-proxy-bg)',
+                borderColor: 'var(--status-proxy-border)',
+                color: 'var(--status-proxy)',
+              }
+            : undefined
+        }
       >
         <button
           type="button"
@@ -97,7 +104,7 @@ export function ProxyPill({
           className="inline-flex cursor-pointer items-center gap-1.5 px-2.5 py-1 transition hover:bg-white/5 disabled:opacity-50"
         >
           {enabled ? (
-            <Shield className="h-3.5 w-3.5 text-cyan-500" />
+            <Shield className="h-3.5 w-3.5" style={{ color: 'var(--status-proxy)' }} />
           ) : (
             <ShieldOff className="h-3.5 w-3.5 opacity-60" />
           )}

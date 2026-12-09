@@ -14,6 +14,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ActiveQueuePanel } from './components/ActiveQueuePanel';
 import { AddEditModal } from './components/AddEditModal';
 import { CliLaunchModal } from './components/CliLaunchModal';
+import { DockBar } from './components/DockBar';
 import { FocusStage } from './components/FocusStage';
 import { FolderModal } from './components/FolderModal';
 import { FolderTile } from './components/FolderTile';
@@ -39,18 +40,24 @@ import { createFolderCoordinator, latestConfig } from './utils/folderController'
 import { createProxyController } from './utils/proxyController';
 import {
   APP_THEMES,
+  applyAmbientSpeed,
   applyWindowTheme,
   getNextTheme,
+  readStoredAmbientSpeed,
   readStoredTheme,
   type AppTheme,
 } from './utils/theme';
-import { resolvePrimaryAction, resolveSecondaryAction } from './utils/windowActions';
+import {
+  formatStopIdleSkipDetail,
+  planStopIdleAgents,
+  resolvePrimaryAction,
+  resolveSecondaryAction,
+} from './utils/windowActions';
 
-type FilterTab = 'all' | 'running' | 'desktop' | 'cli' | 'service' | 'router' | 'vpn';
+type FilterTab = 'all' | 'desktop' | 'cli' | 'service' | 'router' | 'vpn';
 
 const filterTabs: { id: FilterTab; label: string }[] = [
   { id: 'all', label: '全部' },
-  { id: 'running', label: '运行中' },
   { id: 'desktop', label: '桌面端' },
   { id: 'cli', label: 'CLI' },
   { id: 'service', label: '服务' },
@@ -86,6 +93,7 @@ export function App() {
       mihomo_api_url: null,
       has_mihomo_secret: false,
     },
+    stop_all_whitelist: [],
   });
   const [statuses, setStatuses] = useState<Record<string, AgentStatus>>({});
   const [proxyStatus, setProxyStatus] = useState<ProxyStatus | null>(null);
@@ -93,6 +101,7 @@ export function App() {
   const [proxyBusy, setProxyBusy] = useState(false);
   const [icons, setIcons] = useState<Record<string, string>>({});
   const [theme, setTheme] = useState<AppTheme>(() => readStoredTheme());
+  const [ambientSpeed, setAmbientSpeed] = useState<number>(() => readStoredAmbientSpeed());
   const [search, setSearch] = useState('');
   const [tab, setTab] = useState<FilterTab>('all');
   const [folderView, setFolderView] = useState<boolean>(() => {
@@ -121,6 +130,8 @@ export function App() {
   const [newFolderName, setNewFolderName] = useState('');
   const folderCoordinatorRef = useRef(createFolderCoordinator());
   const proxyControllerRef = useRef(createProxyController());
+  const pinPendingRef = useRef<Set<string>>(new Set());
+  const whitelistPendingRef = useRef<Set<string>>(new Set());
 
   const showNotice = useCallback((msg: string, error = false) => {
     setToast({ msg, error });
@@ -184,6 +195,10 @@ export function App() {
   useEffect(() => {
     void applyWindowTheme(theme);
   }, [theme]);
+
+  useEffect(() => {
+    applyAmbientSpeed(ambientSpeed);
+  }, [ambientSpeed]);
 
   const handleCycleTheme = useCallback(() => {
     setTheme((prev) => {
@@ -350,10 +365,38 @@ export function App() {
   };
 
   const handleTogglePin = async (agent: AgentEntry) => {
+    if (pinPendingRef.current.has(agent.id)) return;
+    pinPendingRef.current.add(agent.id);
+    setAgentBusy(agent.id, true);
     try {
       await runFullConfigMutation(() => invoke<LauncherConfig>('toggle_pin', { id: agent.id }));
     } catch (e) {
       showNotice(String(e), true);
+    } finally {
+      pinPendingRef.current.delete(agent.id);
+      setAgentBusy(agent.id, false);
+    }
+  };
+
+  const handleToggleStopWhitelist = async (agent: AgentEntry) => {
+    if (whitelistPendingRef.current.has(agent.id)) return;
+    whitelistPendingRef.current.add(agent.id);
+    setAgentBusy(agent.id, true);
+    try {
+      const next = await runFullConfigMutation(() =>
+        invoke<LauncherConfig>('toggle_stop_whitelist', { id: agent.id }),
+      );
+      const isNowProtected = next.stop_all_whitelist.includes(agent.id);
+      showNotice(
+        isNowProtected
+          ? `已将 ${agent.name} 加入停空闲白名单`
+          : `已将 ${agent.name} 移出停空闲白名单`,
+      );
+    } catch (e) {
+      showNotice(String(e), true);
+    } finally {
+      whitelistPendingRef.current.delete(agent.id);
+      setAgentBusy(agent.id, false);
     }
   };
 
@@ -405,24 +448,33 @@ export function App() {
   };
 
   const handleStopAll = async () => {
-    const targets = config.agents.filter((a) => statuses[a.id]?.running);
-    if (targets.length === 0) {
-      showNotice('当前没有运行中的软件');
+    const plan = planStopIdleAgents(config.agents, statuses, config.stop_all_whitelist);
+    const skipDetail = formatStopIdleSkipDetail(
+      plan.skippedBusy.length,
+      plan.skippedWhitelisted.length,
+    );
+    if (plan.targets.length === 0) {
+      showNotice(
+        skipDetail
+          ? `没有可停止的空闲软件（已跳过 ${skipDetail}）`
+          : '当前没有运行中的软件',
+      );
       return;
     }
     setStoppingAll(true);
     try {
       const results = await Promise.allSettled(
-        targets.map((a) => invoke('stop_agent', { id: a.id, force: false })),
+        plan.targets.map((a) => invoke('stop_agent', { id: a.id, force: false })),
       );
       const okCount = results.filter((r) => r.status === 'fulfilled').length;
       const failCount = results.length - okCount;
+      const skipSuffix = skipDetail ? `（跳过 ${skipDetail}）` : '';
       if (failCount === 0) {
-        showNotice(`已一键停止全部 ${okCount} 个软件`);
+        showNotice(`已停止 ${okCount} 个空闲软件${skipSuffix}`);
       } else {
         const reasons = results.flatMap((result, index) => result.status === 'rejected'
-          ? [`${targets[index].name}：${String(result.reason)}`] : []);
-        showNotice(`已停止 ${okCount} 个软件。${reasons.join('；')}`, true);
+          ? [`${plan.targets[index].name}：${String(result.reason)}`] : []);
+        showNotice(`已停止 ${okCount} 个空闲软件${skipSuffix}。${reasons.join('；')}`, true);
       }
       setTimeout(() => void refreshStatuses(), 600);
     } finally {
@@ -598,8 +650,6 @@ export function App() {
   const filteredAgents = useMemo(() => {
     const q = search.trim().toLowerCase();
     const list = config.agents.filter((a) => {
-      const isRunning = statuses[a.id]?.running ?? false;
-      if (tab === 'running' && !isRunning) return false;
       if (tab === 'desktop' && a.kind !== 'desktop') return false;
       if (tab === 'cli' && a.kind !== 'cli') return false;
       if (tab === 'service' && a.kind !== 'service') return false;
@@ -615,7 +665,7 @@ export function App() {
       );
     });
     return sortAgents(list);
-  }, [config.agents, statuses, search, tab, sortAgents]);
+  }, [config.agents, search, tab, sortAgents]);
 
   const useFolders = tab === 'all' && !search.trim() && folderView;
 
@@ -669,17 +719,26 @@ export function App() {
     [runningAgents, statuses],
   );
 
+  const whitelistIds = useMemo(
+    () => new Set(config.stop_all_whitelist),
+    [config.stop_all_whitelist],
+  );
+
+  const stopIdlePlan = useMemo(
+    () => planStopIdleAgents(config.agents, statuses, config.stop_all_whitelist),
+    [config.agents, statuses, config.stop_all_whitelist],
+  );
+
   const renderTile = (agent: AgentEntry, draggable = false) => (
     <SpatialTile
       key={agent.id}
       agent={agent}
       status={statuses[agent.id]}
       icon={getIcon(agent)}
-      selected={false}
       busy={Boolean(busyIds[agent.id])}
+      whitelisted={whitelistIds.has(agent.id)}
       folders={config.folders}
       draggable={draggable}
-      onSelect={() => {}}
       onDropOnAgent={draggable ? handleDropOnAgent : undefined}
       onPrimaryClick={handlePrimaryIconClick}
       onSecondaryClick={handleSecondaryIconClick}
@@ -688,6 +747,7 @@ export function App() {
       onRestart={handleRestart}
       onWindow={handleWindow}
       onTogglePin={handleTogglePin}
+      onToggleWhitelist={(a) => void handleToggleStopWhitelist(a)}
       onEdit={(a) => setEditingAgent(a)}
       onDelete={handleDelete}
       onOpenFolder={handleOpenFolder}
@@ -700,14 +760,20 @@ export function App() {
       className="spatial-shell relative flex h-screen flex-col overflow-hidden select-none"
       style={{ boxShadow: 'inset 0 0 0 1px var(--shell-border)' }}
     >
-      {/* Integrated Frameless TitleBar */}
+      {/* Animated Ambient Liquid Glass Backdrop */}
+      <div className="ambient-backdrop" aria-hidden="true">
+        <div className="ambient-cloud ambient-cloud-1" />
+        <div className="ambient-cloud ambient-cloud-2" />
+        <div className="ambient-cloud ambient-cloud-3" />
+        <div className="ambient-ribbon" />
+      </div>
+
+      {/* Seamless Integrated Frameless TitleBar */}
       <TitleBar
         version={updates.version}
         availableUpdateVersion={updates.available?.version ?? null}
         configReady={configReady}
         theme={theme}
-        hideShortcut={config.hide_shortcut}
-        hidingAll={hidingAll}
         proxyStatus={proxyStatus}
         proxyReadFailed={proxyReadFailed}
         proxyBusy={proxyBusy}
@@ -716,14 +782,13 @@ export function App() {
         onOpenAdd={() => setEditingAgent(null)}
         onOpenSettings={() => setShowSettings(true)}
         onOpenUpdate={updates.openPrompt}
-        onHideAll={() => void handleHideAll()}
         onToggleProxy={(enable) => void handleToggleProxy(enable)}
         onChangeProxyMode={(mode) => void handleChangeProxyMode(mode)}
         onOpenVpnApp={handleOpenVpnApp}
       />
 
       {/* Hero Spotlight Search */}
-      <div className="relative z-10 mx-auto w-full max-w-2xl shrink-0 px-5 pt-3 pb-2">
+      <div className="relative z-10 mx-auto w-full max-w-2xl shrink-0 px-5 pt-1.5 pb-2">
         <div className="spatial-hero-search relative flex items-center rounded-2xl px-3.5 py-2">
           <Search
             className="mr-2.5 h-4 w-4 shrink-0"
@@ -789,13 +854,17 @@ export function App() {
         </div>
       )}
 
-      {/* Asymmetric Bento Two-Column Stage (Plan A: Compact Overview + Wide Launchpad) */}
-      <main className="relative z-10 mx-auto grid min-h-0 w-full max-w-[1440px] flex-1 grid-cols-1 gap-4 px-5 py-2 lg:grid-cols-12">
-        {/* Left Column: Compact Running Overview Strip + Active Queue / Pinned */}
-        <section className="flex min-h-0 flex-col gap-3 lg:col-span-4">
+      {/* 2x2 Spatial Bento Stage (Left: Live Running Center, Right: Minimal Pinned Dock + Launchpad Library) */}
+      <main className="relative z-10 mx-auto grid min-h-0 w-full max-w-[1440px] flex-1 grid-cols-1 gap-4 px-5 py-2 md:grid-cols-12">
+        {/* Left Column: Running Overview Strip + Dedicated Active Queue */}
+        <section className="flex min-h-0 flex-col gap-3 md:col-span-5 lg:col-span-4">
           <FocusStage
             runningCount={runningCount}
+            stoppableCount={stopIdlePlan.targets.length}
+            skippedBusyCount={stopIdlePlan.skippedBusy.length}
+            skippedWhitelistCount={stopIdlePlan.skippedWhitelisted.length}
             totalMemoryMb={totalRunningMemoryMb}
+            hideShortcut={config.hide_shortcut}
             hidingAll={hidingAll}
             stoppingAll={stoppingAll}
             onHideAll={() => void handleHideAll()}
@@ -803,7 +872,7 @@ export function App() {
           />
           <ActiveQueuePanel
             runningAgents={runningAgents}
-            pinnedAgents={pinnedAgents}
+            whitelistIds={whitelistIds}
             statuses={statuses}
             getIcon={getIcon}
             busyIds={busyIds}
@@ -815,27 +884,35 @@ export function App() {
           />
         </section>
 
-        {/* Right Column: Wide Launchpad Matrix + Win11 Folders */}
-        <section className="spatial-bento flex min-h-0 flex-col rounded-[22px] p-4 lg:col-span-8">
-          {/* Filter Tabs & View Controls */}
-          <div className="mb-3 flex flex-wrap items-center gap-1.5">
-            <div className="flex flex-wrap items-center gap-1">
-              {filterTabs.map((t) => (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => setTab(t.id)}
-                  className={`cursor-pointer rounded-full px-2.5 py-1 text-xs font-medium transition ${
-                    tab === t.id ? 'spatial-pill-active' : 'spatial-pill'
-                  }`}
-                >
-                  {t.label}
-                  {t.id === 'running' && runningCount > 0 && (
-                    <span className="ml-1 font-mono text-[10px] opacity-80">{runningCount}</span>
-                  )}
-                </button>
-              ))}
-            </div>
+        {/* Right Column: Minimal Icon-Only Pinned Dock + Wide Launchpad Matrix */}
+        <section className="flex min-h-0 flex-col gap-3 md:col-span-7 lg:col-span-8">
+          <DockBar
+            agents={pinnedAgents}
+            statuses={statuses}
+            getIcon={getIcon}
+            busyIds={busyIds}
+            onPrimaryClick={handlePrimaryIconClick}
+            onSecondaryClick={handleSecondaryIconClick}
+            onTogglePin={handleTogglePin}
+          />
+
+          <div className="spatial-bento flex min-h-0 flex-1 flex-col rounded-[22px] p-4">
+            {/* Filter Tabs & View Controls */}
+            <div className="mb-3 flex flex-wrap items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1">
+                {filterTabs.map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setTab(t.id)}
+                    className={`cursor-pointer rounded-full px-2.5 py-1 text-xs font-medium transition ${
+                      tab === t.id ? 'spatial-pill-active' : 'spatial-pill'
+                    }`}
+                  >
+                    {t.label}
+                  </button>
+                ))}
+              </div>
 
             <div className="ml-auto flex shrink-0 items-center gap-1">
               {tab === 'all' && !search.trim() && (
@@ -984,17 +1061,14 @@ export function App() {
               </div>
             )}
           </div>
+          </div>
         </section>
       </main>
 
       {/* Compact Bottom Status & Shortcut Footer */}
       <footer
-        className="relative z-10 flex h-8 shrink-0 items-center justify-between px-5 text-[11px]"
-        style={{
-          background: 'var(--footer-bg)',
-          borderTop: '1px solid var(--divider)',
-          color: 'var(--text-subtle)',
-        }}
+        className="relative z-10 flex h-8 shrink-0 items-center justify-between bg-transparent px-5 text-[11px]"
+        style={{ color: 'var(--text-subtle)' }}
       >
         <div className="flex items-center gap-3 overflow-hidden">
           {config.toggle_shortcut && (
@@ -1008,7 +1082,7 @@ export function App() {
             </span>
           )}
           <span className="hidden truncate md:inline">
-            双击唤起/启动 · 悬停卡片或队列一键重启/关闭 · 右键隐藏/恢复
+            常用区单击即启 · 卡片双击启/唤 · 右键隐藏/恢复
           </span>
         </div>
 
@@ -1017,11 +1091,15 @@ export function App() {
             纳管 <strong style={{ color: 'var(--text-secondary)' }}>{config.agents.length}</strong>
           </span>
           <span>·</span>
-          <span className="font-medium text-emerald-500">{runningCount} 运行中</span>
+          <span className="font-medium" style={{ color: 'var(--status-running)' }}>
+            {runningCount} 运行中
+          </span>
           {busyCount > 0 && (
             <>
               <span>·</span>
-              <span className="font-medium text-amber-500">{busyCount} 忙碌</span>
+              <span className="font-medium" style={{ color: 'var(--status-busy)' }}>
+                {busyCount} 忙碌
+              </span>
             </>
           )}
         </div>
@@ -1095,6 +1173,7 @@ export function App() {
           ungroupedAgents={ungroupedAgents}
           allFolders={config.folders}
           statuses={statuses}
+          whitelistIds={whitelistIds}
           getIcon={getIcon}
           busyIds={busyIds}
           onClose={() => setOpenFolderId(null)}
@@ -1108,6 +1187,7 @@ export function App() {
           onRestart={handleRestart}
           onWindow={handleWindow}
           onTogglePin={handleTogglePin}
+          onToggleWhitelist={(a) => void handleToggleStopWhitelist(a)}
           onEdit={(a) => setEditingAgent(a)}
           onDelete={handleDelete}
           onOpenFolder={handleOpenFolder}
@@ -1159,15 +1239,25 @@ export function App() {
           currentHideShortcut={config.hide_shortcut}
           currentAutoCheck={config.auto_check_update}
           currentProxyConfig={config.proxy_config}
+          currentStopWhitelist={config.stop_all_whitelist}
           currentTheme={theme}
           onChangeTheme={setTheme}
+          currentAmbientSpeed={ambientSpeed}
+          onChangeAmbientSpeed={setAmbientSpeed}
           agents={config.agents}
           updates={updates}
-          onSaveSettings={async (shortcut, hideShortcut, autostart, autoCheckUpdate, proxyConfig: ProxyConfig) => {
+          onSaveSettings={async (
+            shortcut,
+            hideShortcut,
+            autostart,
+            autoCheckUpdate,
+            proxyConfig: ProxyConfig,
+            stopAllWhitelist: string[],
+          ) => {
             await runFullConfigMutation(() => invoke<LauncherConfig>('update_settings', {
-              shortcut, hideShortcut, autostart, autoCheckUpdate, proxyConfig,
+              shortcut, hideShortcut, autostart, autoCheckUpdate, proxyConfig, stopAllWhitelist,
             }));
-            showNotice('已保存启动器与代理设置');
+            showNotice('已保存启动器与白名单设置');
             void refreshProxyStatus();
           }}
           onClose={() => setShowSettings(false)}

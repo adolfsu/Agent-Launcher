@@ -105,7 +105,10 @@ export function FolderTile({
         >
           <span>{agents.length} 个软件</span>
           {runningCount > 0 && (
-            <span className={busyCount > 0 ? 'text-amber-500' : 'text-emerald-500'}>
+            <span
+              className="font-medium"
+              style={{ color: busyCount > 0 ? 'var(--status-busy)' : 'var(--status-running)' }}
+            >
               · {runningCount} 运行中
               {busyCount > 0 ? ` (${busyCount} 忙碌)` : ''}
             </span>

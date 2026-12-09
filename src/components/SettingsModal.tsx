@@ -1,18 +1,40 @@
 import { invoke } from '@tauri-apps/api/core';
-import { Keyboard, Palette, RotateCcw, Settings, Shield, Sparkles, Sun, Trash2, X } from 'lucide-react';
+import {
+  Check,
+  Keyboard,
+  Palette,
+  RotateCcw,
+  Settings,
+  Shield,
+  ShieldCheck,
+  Sparkles,
+  Sun,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { LauncherUpdates } from './LauncherUpdates';
 import type { useLauncherUpdates } from '../hooks/useLauncherUpdates';
 import type { AgentEntry, ProxyConfig } from '../types/agent';
-import { APP_THEMES, type AppTheme } from '../utils/theme';
+import {
+  AMBIENT_SPEED_MAX,
+  AMBIENT_SPEED_MIN,
+  AMBIENT_SPEED_STEP,
+  APP_THEMES,
+  formatAmbientSpeed,
+  type AppTheme,
+} from '../utils/theme';
 
 interface SettingsModalProps {
   currentShortcut: string | null;
   currentHideShortcut: string | null;
   currentAutoCheck: boolean;
   currentProxyConfig: ProxyConfig;
+  currentStopWhitelist: string[];
   currentTheme: AppTheme;
   onChangeTheme: (theme: AppTheme) => void;
+  currentAmbientSpeed: number;
+  onChangeAmbientSpeed: (speed: number) => void;
   agents: AgentEntry[];
   updates: ReturnType<typeof useLauncherUpdates>;
   onSaveSettings: (
@@ -21,6 +43,7 @@ interface SettingsModalProps {
     autostart: boolean,
     autoCheck: boolean,
     proxyConfig: ProxyConfig,
+    stopAllWhitelist: string[],
   ) => Promise<void>;
   onClose: () => void;
 }
@@ -106,8 +129,11 @@ export function SettingsModal({
   currentHideShortcut,
   currentAutoCheck,
   currentProxyConfig,
+  currentStopWhitelist,
   currentTheme,
   onChangeTheme,
+  currentAmbientSpeed,
+  onChangeAmbientSpeed,
   agents,
   updates,
   onSaveSettings,
@@ -121,6 +147,7 @@ export function SettingsModal({
   const [saving, setSaving] = useState(false);
   const [autoCheck, setAutoCheck] = useState(currentAutoCheck);
   const [proxyDraft, setProxyDraft] = useState<ProxyConfig>(currentProxyConfig);
+  const [whitelistDraft, setWhitelistDraft] = useState<string[]>(currentStopWhitelist);
   const [configPath, setConfigPath] = useState('');
   const [autostart, setAutostart] = useState<boolean | null>(null);
   const [autostartError, setAutostartError] = useState<string | null>(null);
@@ -203,7 +230,14 @@ export function SettingsModal({
     setSaving(true);
     setSaveError(null);
     try {
-      await onSaveSettings(drafts.panel, drafts.hide, autostart, autoCheck, proxyDraft);
+      await onSaveSettings(
+        drafts.panel,
+        drafts.hide,
+        autostart,
+        autoCheck,
+        proxyDraft,
+        whitelistDraft,
+      );
       onClose();
     } catch (e) {
       setSaveError(String(e));
@@ -265,6 +299,60 @@ export function SettingsModal({
                   </button>
                 );
               })}
+            </div>
+
+            {/* Ambient Background Motion Speed Control */}
+            <div className="mt-3.5 border-t border-slate-800/80 pt-3">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="ambient-speed-slider"
+                  className="text-xs font-medium text-slate-200"
+                >
+                  背景动效速度
+                </label>
+                <span
+                  className="rounded-md bg-slate-800/90 px-2 py-0.5 font-mono text-[11px] font-semibold"
+                  style={{ color: 'var(--status-hidden)' }}
+                >
+                  {formatAmbientSpeed(currentAmbientSpeed)}
+                </span>
+              </div>
+              <input
+                id="ambient-speed-slider"
+                type="range"
+                min={AMBIENT_SPEED_MIN}
+                max={AMBIENT_SPEED_MAX}
+                step={AMBIENT_SPEED_STEP}
+                value={currentAmbientSpeed}
+                onChange={(e) => onChangeAmbientSpeed(Number(e.target.value))}
+                aria-label="背景动效速度"
+                className="mt-2 w-full cursor-pointer accent-indigo-500"
+              />
+              <div className="mt-1.5 flex items-center justify-between text-[11px] text-slate-400">
+                {[
+                  { value: 0, label: '关闭' },
+                  { value: 0.5, label: '0.5×' },
+                  { value: 1, label: '1× 默认' },
+                  { value: 1.5, label: '1.5×' },
+                  { value: 2, label: '2×' },
+                ].map((preset) => (
+                  <button
+                    key={preset.value}
+                    type="button"
+                    onClick={() => onChangeAmbientSpeed(preset.value)}
+                    style={
+                      currentAmbientSpeed === preset.value
+                        ? { color: 'var(--status-hidden)' }
+                        : undefined
+                    }
+                    className={`cursor-pointer rounded px-1.5 py-0.5 transition hover:text-slate-100 ${
+                      currentAmbientSpeed === preset.value ? 'font-semibold' : 'text-slate-400'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
 
@@ -356,6 +444,89 @@ export function SettingsModal({
             );
           })}
           {registrationWarning && <p role="alert" className="text-xs text-amber-300">{registrationWarning}</p>}
+
+          {/* Stop-Idle Whitelist Settings */}
+          <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="h-4 w-4" style={{ color: 'var(--status-running)' }} />
+                <h3 className="text-sm font-medium text-slate-100">停空闲白名单</h3>
+                <span className="rounded-md bg-slate-800/90 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                  已保护 {whitelistDraft.length}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                {agents.some((a) => a.kind === 'vpn' || a.kind === 'router') && (
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => {
+                      const infraIds = agents
+                        .filter((a) => a.kind === 'vpn' || a.kind === 'router')
+                        .map((a) => a.id);
+                      setWhitelistDraft((prev) => Array.from(new Set([...prev, ...infraIds])));
+                    }}
+                    className="cursor-pointer rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-300 transition hover:border-emerald-500/50 hover:text-slate-100 disabled:opacity-50"
+                  >
+                    保护 VPN / 中转
+                  </button>
+                )}
+                {whitelistDraft.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => setWhitelistDraft([])}
+                    className="cursor-pointer rounded-lg border border-slate-800 px-2 py-1 text-[11px] text-slate-400 transition hover:border-rose-500/40 hover:text-rose-300 disabled:opacity-50"
+                  >
+                    清空
+                  </button>
+                )}
+              </div>
+            </div>
+            <p className="mt-1 text-xs leading-relaxed text-slate-400">
+              点击左栏「停空闲」时，自动跳过忙碌中的软件和下方勾选的软件（单独点击某个软件的关闭按钮仍可直接关闭）。
+            </p>
+            {agents.length === 0 ? (
+              <p className="mt-3 text-xs text-slate-500">当前还没有纳管任何软件。</p>
+            ) : (
+              <div className="mt-3 grid max-h-44 grid-cols-2 gap-1.5 overflow-y-auto pr-1">
+                {agents.map((a) => {
+                  const checked = whitelistDraft.includes(a.id);
+                  return (
+                    <button
+                      key={a.id}
+                      type="button"
+                      disabled={saving}
+                      aria-pressed={checked}
+                      onClick={() =>
+                        setWhitelistDraft((prev) =>
+                          prev.includes(a.id)
+                            ? prev.filter((id) => id !== a.id)
+                            : [...prev, a.id],
+                        )
+                      }
+                      className={`flex cursor-pointer items-center gap-2 rounded-xl border px-2.5 py-2 text-left text-xs transition disabled:opacity-50 ${
+                        checked
+                          ? 'border-emerald-500/55 bg-emerald-500/15 text-slate-100'
+                          : 'border-slate-800 bg-slate-900/70 text-slate-300 hover:border-slate-700'
+                      }`}
+                    >
+                      <span
+                        className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
+                          checked
+                            ? 'border-emerald-500 bg-emerald-500 text-white'
+                            : 'border-slate-600 bg-transparent'
+                        }`}
+                      >
+                        {checked && <Check className="h-3 w-3" />}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate font-medium">{a.name}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
 
           {/* Proxy & Clash Verge Settings */}
           <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4">

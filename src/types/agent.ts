@@ -95,6 +95,7 @@ export interface LauncherConfig {
   hide_shortcut: string | null;
   folders: AgentFolder[];
   proxy_config: ProxyConfig;
+  stop_all_whitelist: string[];
 }
 
 export type UpdateSource = 'cnb' | 'github';

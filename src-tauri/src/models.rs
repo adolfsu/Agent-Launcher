@@ -172,6 +172,18 @@ pub struct LauncherConfig {
     pub folders: Vec<AgentFolder>,
     #[serde(default)]
     pub proxy_config: ProxyConfig,
+    #[serde(default)]
+    pub stop_all_whitelist: Vec<String>,
+}
+
+pub fn normalize_stop_whitelist(ids: Vec<String>, agents: &[AgentEntry]) -> Vec<String> {
+    let mut out = Vec::new();
+    for id in ids {
+        if agents.iter().any(|a| a.id == id) && !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
 }
 
 impl Default for LauncherConfig {
@@ -196,6 +208,7 @@ impl Default for LauncherConfig {
             skipped_version: None,
             folders: Vec::new(),
             proxy_config: ProxyConfig::default(),
+            stop_all_whitelist: Vec::new(),
         }
     }
 }
@@ -215,5 +228,31 @@ mod tests {
         assert_eq!(cfg.scan_dirs, [r"E:\Tools"]);
         assert!(cfg.folders.is_empty());
         assert_eq!(cfg.proxy_config.proxy_server, "127.0.0.1:7897");
+        assert!(cfg.stop_all_whitelist.is_empty());
+    }
+
+    #[test]
+    fn normalize_stop_whitelist_deduplicates_and_drops_unknown_ids() {
+        let make = |id: &str| AgentEntry {
+            id: id.to_string(),
+            name: id.to_string(),
+            signature_id: None,
+            kind: AgentKind::Desktop,
+            launch_mode: LaunchMode::Executable,
+            executable_path: String::new(),
+            args: String::new(),
+            working_dir: None,
+            process_names: Vec::new(),
+            description: String::new(),
+            tags: Vec::new(),
+            pinned: false,
+            is_auto_detected: false,
+        };
+        let agents = vec![make("a"), make("b")];
+        let normalized = normalize_stop_whitelist(
+            vec!["b".into(), "missing".into(), "a".into(), "b".into()],
+            &agents,
+        );
+        assert_eq!(normalized, vec!["b".to_string(), "a".to_string()]);
     }
 }

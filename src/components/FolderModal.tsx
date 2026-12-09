@@ -9,6 +9,7 @@ interface FolderModalProps {
   ungroupedAgents: AgentEntry[];
   allFolders: AgentFolder[];
   statuses: Record<string, AgentStatus>;
+  whitelistIds: Set<string>;
   getIcon: (agent: AgentEntry) => { src: string; inherited: boolean } | null;
   busyIds: Record<string, boolean>;
   onClose: () => void;
@@ -22,6 +23,7 @@ interface FolderModalProps {
   onRestart: (agent: AgentEntry) => void;
   onWindow: (agent: AgentEntry, show: boolean) => void;
   onTogglePin: (agent: AgentEntry) => void;
+  onToggleWhitelist: (agent: AgentEntry) => void;
   onEdit: (agent: AgentEntry) => void;
   onDelete: (agent: AgentEntry) => void;
   onOpenFolder: (agent: AgentEntry) => void;
@@ -33,6 +35,7 @@ export function FolderModal({
   ungroupedAgents,
   allFolders,
   statuses,
+  whitelistIds,
   getIcon,
   busyIds,
   onClose,
@@ -46,6 +49,7 @@ export function FolderModal({
   onRestart,
   onWindow,
   onTogglePin,
+  onToggleWhitelist,
   onEdit,
   onDelete,
   onOpenFolder,
@@ -219,6 +223,7 @@ export function FolderModal({
                   status={statuses[agent.id]}
                   icon={getIcon(agent)}
                   busy={Boolean(busyIds[agent.id])}
+                  whitelisted={whitelistIds.has(agent.id)}
                   folders={allFolders}
                   currentFolderId={folder.id}
                   onPrimaryClick={onPrimaryClick}
@@ -228,6 +233,7 @@ export function FolderModal({
                   onRestart={onRestart}
                   onWindow={onWindow}
                   onTogglePin={onTogglePin}
+                  onToggleWhitelist={onToggleWhitelist}
                   onEdit={onEdit}
                   onDelete={onDelete}
                   onOpenFolder={onOpenFolder}

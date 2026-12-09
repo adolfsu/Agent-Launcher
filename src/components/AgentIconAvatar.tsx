@@ -10,6 +10,7 @@ interface AgentIconAvatarProps {
   icon?: { src: string; inherited: boolean } | null;
   size?: 'xs' | 'sm' | 'md';
   showBadges?: boolean;
+  showBadgeTitles?: boolean;
 }
 
 const sizeMap = {
@@ -24,6 +25,7 @@ export function AgentIconAvatar({
   icon = null,
   size = 'md',
   showBadges = true,
+  showBadgeTitles = true,
 }: AgentIconAvatarProps) {
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const theme = getAgentVisualTheme(agent);
@@ -75,7 +77,7 @@ export function AgentIconAvatar({
 
       {showBadges && running && (
         <span
-          title={busy ? '有任务运行中' : '运行中（空闲）'}
+          title={showBadgeTitles ? (busy ? '有任务运行中' : '运行中（空闲）') : undefined}
           className={`absolute -top-0.5 -right-0.5 flex items-center justify-center ${sz.dot}`}
         >
           {busy && (
@@ -93,7 +95,7 @@ export function AgentIconAvatar({
 
       {showBadges && hidden && size !== 'xs' && (
         <span
-          title="窗口已隐藏"
+          title={showBadgeTitles ? '窗口已隐藏' : undefined}
           className="absolute -bottom-1 -left-1 flex h-4 w-4 items-center justify-center rounded-full border border-slate-900 bg-slate-800 text-slate-300 shadow"
         >
           <EyeOff className="h-2.5 w-2.5" />

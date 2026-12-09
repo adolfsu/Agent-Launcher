@@ -9,9 +9,14 @@ import type {
 } from '../src/types/agent.ts';
 import { createFolderCoordinator, latestConfig } from '../src/utils/folderController.ts';
 import { createProxyController } from '../src/utils/proxyController.ts';
+import { formatAmbientSpeed, normalizeAmbientSpeed } from '../src/utils/theme.ts';
 import {
+  computeDockTooltipPosition,
+  formatStopIdleSkipDetail,
   getDockStateLabel,
+  getDockStatusBadge,
   getTileIconTitle,
+  planStopIdleAgents,
   resolvePrimaryAction,
   resolveSecondaryAction,
 } from '../src/utils/windowActions.ts';
@@ -52,6 +57,7 @@ function makeConfig(agents: AgentEntry[], folders: AgentFolder[] = []): Launcher
       mihomo_api_url: null,
       has_mihomo_secret: false,
     },
+    stop_all_whitelist: [],
   };
 }
 
@@ -272,4 +278,147 @@ test('proxy controller: blocks duplicate toggle, preserves state on timeout, dis
   );
   assert.equal(switched, true);
   assert.equal(uiStatus.mihomo_mode, 'global');
+});
+
+test('dock status badge stays consistent with window state across all 6 combinations', () => {
+  const base: AgentStatus = {
+    id: 'cli',
+    running: false,
+    pids: [],
+    instance_count: 0,
+    memory_mb: 0,
+    window_state: 'none',
+    activity: 'idle',
+    cpu_percent: 0,
+    io_kbps: 0,
+  };
+
+  assert.deepEqual(getDockStatusBadge(base), { label: '未启动', tone: 'stopped' });
+  assert.deepEqual(
+    getDockStatusBadge({ ...base, running: false, window_state: 'visible' }),
+    { label: '窗口已打开', tone: 'running' },
+  );
+  assert.deepEqual(
+    getDockStatusBadge({ ...base, running: false, window_state: 'hidden' }),
+    { label: '窗口已隐藏', tone: 'hidden' },
+  );
+  assert.deepEqual(
+    getDockStatusBadge({ ...base, running: true, window_state: 'visible', memory_mb: 512 }),
+    { label: '运行中 · 512 MB', tone: 'running' },
+  );
+  assert.deepEqual(
+    getDockStatusBadge({ ...base, running: true, window_state: 'hidden', memory_mb: 256 }),
+    { label: '后台隐藏 · 256 MB', tone: 'hidden' },
+  );
+  assert.deepEqual(
+    getDockStatusBadge({ ...base, running: true, activity: 'busy', window_state: 'visible', memory_mb: 1024 }),
+    { label: '忙碌 · 1024 MB', tone: 'busy' },
+  );
+});
+
+test('dock tooltip position tracks moved focus target, clamps to viewport, and hides when scrolled out of view', () => {
+  const viewport = { width: 880, height: 600 };
+  const scrollRect = { left: 420, right: 820 };
+
+  // Reordered button moved 104px left stays centered on new button rect
+  const before = computeDockTooltipPosition(
+    { left: 600, right: 644, top: 120, bottom: 164, width: 44, height: 44 },
+    viewport,
+    scrollRect,
+  );
+  const after = computeDockTooltipPosition(
+    { left: 496, right: 540, top: 120, bottom: 164, width: 44, height: 44 },
+    viewport,
+    scrollRect,
+  );
+  assert.deepEqual(before, { left: 622, top: 172 });
+  assert.deepEqual(after, { left: 518, top: 172 });
+  assert.equal((before?.left ?? 0) - (after?.left ?? 0), 104);
+
+  // Clamps near right edge of viewport
+  const nearRight = computeDockTooltipPosition(
+    { left: 780, right: 824, top: 120, bottom: 164, width: 44, height: 44 },
+    viewport,
+    scrollRect,
+  );
+  assert.deepEqual(nearRight, { left: 880 - 144 - 12, top: 172 });
+
+  // Flips above when insufficient room below
+  const nearBottom = computeDockTooltipPosition(
+    { left: 520, right: 564, top: 520, bottom: 564, width: 44, height: 44 },
+    viewport,
+    scrollRect,
+  );
+  assert.deepEqual(nearBottom, { left: 542, bottom: 600 - 520 + 8 });
+
+  // Hidden when scrolled completely outside container bounds
+  const scrolledOut = computeDockTooltipPosition(
+    { left: 360, right: 404, top: 120, bottom: 164, width: 44, height: 44 },
+    viewport,
+    scrollRect,
+  );
+  assert.equal(scrolledOut, null);
+});
+
+test('ambient background motion speed clamps, snaps to 0.25 steps, and formats off state', () => {
+  assert.equal(normalizeAmbientSpeed(0), 0);
+  assert.equal(normalizeAmbientSpeed(-1), 0);
+  assert.equal(normalizeAmbientSpeed(3.5), 2);
+  assert.equal(normalizeAmbientSpeed(1.13), 1.25);
+  assert.equal(normalizeAmbientSpeed('0.5'), 0.5);
+  assert.equal(normalizeAmbientSpeed('invalid'), 1);
+  assert.equal(formatAmbientSpeed(0), '已关闭');
+  assert.equal(formatAmbientSpeed(1), '1×');
+  assert.equal(formatAmbientSpeed(1.5), '1.5×');
+});
+
+test('planStopIdleAgents stops only running idle non-whitelisted agents without double counting', () => {
+  const agents = [
+    makeAgent('idle-stop'),
+    makeAgent('busy-skip'),
+    makeAgent('wl-idle-skip', { kind: 'vpn' }),
+    makeAgent('wl-busy-skip', { kind: 'router' }),
+    makeAgent('stopped-ignore'),
+  ];
+  const makeStatus = (
+    id: string,
+    running: boolean,
+    activity: 'idle' | 'busy' = 'idle',
+  ): AgentStatus => ({
+    id,
+    running,
+    pids: running ? [1] : [],
+    instance_count: running ? 1 : 0,
+    memory_mb: running ? 128 : 0,
+    window_state: running ? 'visible' : 'none',
+    activity,
+    cpu_percent: 0,
+    io_kbps: 0,
+  });
+  const statuses: Record<string, AgentStatus> = {
+    'idle-stop': makeStatus('idle-stop', true, 'idle'),
+    'busy-skip': makeStatus('busy-skip', true, 'busy'),
+    'wl-idle-skip': makeStatus('wl-idle-skip', true, 'idle'),
+    'wl-busy-skip': makeStatus('wl-busy-skip', true, 'busy'),
+    'stopped-ignore': makeStatus('stopped-ignore', false, 'idle'),
+  };
+
+  const plan = planStopIdleAgents(agents, statuses, ['wl-idle-skip', 'wl-busy-skip', 'missing']);
+  assert.deepEqual(
+    plan.targets.map((a) => a.id),
+    ['idle-stop'],
+  );
+  assert.deepEqual(
+    plan.skippedBusy.map((a) => a.id),
+    ['busy-skip'],
+  );
+  assert.deepEqual(
+    plan.skippedWhitelisted.map((a) => a.id),
+    ['wl-idle-skip', 'wl-busy-skip'],
+  );
+  assert.equal(
+    formatStopIdleSkipDetail(plan.skippedBusy.length, plan.skippedWhitelisted.length),
+    '1 个忙碌、2 个白名单',
+  );
+  assert.equal(formatStopIdleSkipDetail(0, 0), '');
 });

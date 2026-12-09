@@ -8,6 +8,7 @@ import {
   Pin,
   Play,
   RotateCw,
+  ShieldCheck,
   Skull,
   Square,
   Trash2,
@@ -24,10 +25,11 @@ interface SpatialTileProps {
   icon?: { src: string; inherited: boolean } | null;
   selected?: boolean;
   busy?: boolean;
+  whitelisted?: boolean;
   folders: AgentFolder[];
   currentFolderId?: string | null;
   draggable?: boolean;
-  onSelect: (agent: AgentEntry) => void;
+  onSelect?: (agent: AgentEntry) => void;
   onDragStartAgent?: (agentId: string) => void;
   onDropOnAgent?: (draggedId: string, targetId: string) => void;
   onPrimaryClick: (agent: AgentEntry) => void;
@@ -37,6 +39,7 @@ interface SpatialTileProps {
   onRestart: (agent: AgentEntry) => void;
   onWindow: (agent: AgentEntry, show: boolean) => void;
   onTogglePin: (agent: AgentEntry) => void;
+  onToggleWhitelist?: (agent: AgentEntry) => void;
   onEdit: (agent: AgentEntry) => void;
   onDelete: (agent: AgentEntry) => void;
   onOpenFolder: (agent: AgentEntry) => void;
@@ -58,6 +61,7 @@ export function SpatialTile({
   icon = null,
   selected = false,
   busy = false,
+  whitelisted = false,
   folders,
   currentFolderId = null,
   draggable = false,
@@ -71,6 +75,7 @@ export function SpatialTile({
   onRestart,
   onWindow,
   onTogglePin,
+  onToggleWhitelist,
   onEdit,
   onDelete,
   onOpenFolder,
@@ -155,7 +160,7 @@ export function SpatialTile({
           onDropOnAgent(draggedId, agent.id);
         }
       }}
-      onClick={() => onSelect(agent)}
+      onClick={() => onSelect?.(agent)}
       onDoubleClick={() => onPrimaryClick(agent)}
       onContextMenu={(e) => {
         e.preventDefault();
@@ -167,14 +172,27 @@ export function SpatialTile({
         dragOver ? 'ring-2 ring-indigo-400' : selected ? 'ring-2 ring-indigo-400/75' : ''
       } ${busy ? 'opacity-65' : ''}`}
     >
-      {/* Top-left Pin Indicator */}
-      {agent.pinned && (
-        <span
-          title="已钉选到常用"
-          className="absolute top-2.5 left-2.5 flex h-5 w-5 items-center justify-center rounded-full bg-indigo-500/20 text-indigo-400"
-        >
-          <Pin className="h-2.5 w-2.5" />
-        </span>
+      {/* Top-left Pin / Whitelist Indicators */}
+      {(agent.pinned || whitelisted) && (
+        <div className="absolute top-2.5 left-2.5 flex items-center gap-1">
+          {agent.pinned && (
+            <span
+              title="已钉选到常用"
+              className="flex h-5 w-5 items-center justify-center rounded-full bg-indigo-500/20 text-indigo-400"
+            >
+              <Pin className="h-2.5 w-2.5" />
+            </span>
+          )}
+          {whitelisted && (
+            <span
+              title="已在停空闲白名单中"
+              className="flex h-5 w-5 items-center justify-center rounded-full bg-emerald-500/20"
+              style={{ color: 'var(--status-running)' }}
+            >
+              <ShieldCheck className="h-3 w-3" />
+            </span>
+          )}
+        </div>
       )}
 
       {/* Top-right More Menu Button */}
@@ -206,7 +224,13 @@ export function SpatialTile({
       </div>
       <div
         className="mt-0.5 w-full truncate font-mono text-[11px] tabular-nums transition-opacity duration-150 group-hover:opacity-0"
-        style={{ color: isBusyActivity ? '#f59e0b' : running ? '#10b981' : 'var(--text-muted)' }}
+        style={{
+          color: isBusyActivity
+            ? 'var(--status-busy)'
+            : running
+              ? 'var(--status-running)'
+              : 'var(--text-muted)',
+        }}
       >
         {isBusyActivity
           ? `忙碌 · ${status?.memory_mb ?? 0} MB`
@@ -384,6 +408,23 @@ export function SpatialTile({
               <Pin className="h-3.5 w-3.5 text-indigo-400" />
               {agent.pinned ? '取消钉选' : '钉选到常用'}
             </button>
+
+            {onToggleWhitelist && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  onToggleWhitelist(agent);
+                }}
+                className="flex w-full cursor-pointer items-center gap-2 rounded-xl px-2.5 py-1.5 text-left hover:bg-emerald-500/15"
+              >
+                <ShieldCheck
+                  className="h-3.5 w-3.5"
+                  style={{ color: 'var(--status-running)' }}
+                />
+                {whitelisted ? '移出停空闲白名单' : '加入停空闲白名单'}
+              </button>
+            )}
 
             <button
               type="button"

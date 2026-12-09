@@ -1,6 +1,5 @@
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
-  EyeOff,
   Maximize2,
   Minimize2,
   Minus,
@@ -22,8 +21,6 @@ interface TitleBarProps {
   availableUpdateVersion: string | null;
   configReady: boolean;
   theme: AppTheme;
-  hideShortcut: string | null;
-  hidingAll: boolean;
   proxyStatus: ProxyStatus | null;
   proxyReadFailed: boolean;
   proxyBusy: boolean;
@@ -32,7 +29,6 @@ interface TitleBarProps {
   onOpenAdd: () => void;
   onOpenSettings: () => void;
   onOpenUpdate: () => void;
-  onHideAll: () => void;
   onToggleProxy: (enable: boolean) => void;
   onChangeProxyMode: (mode: 'rule' | 'global' | 'direct') => void;
   onOpenVpnApp: () => void;
@@ -43,8 +39,6 @@ export function TitleBar({
   availableUpdateVersion,
   configReady,
   theme,
-  hideShortcut,
-  hidingAll,
   proxyStatus,
   proxyReadFailed,
   proxyBusy,
@@ -53,7 +47,6 @@ export function TitleBar({
   onOpenAdd,
   onOpenSettings,
   onOpenUpdate,
-  onHideAll,
   onToggleProxy,
   onChangeProxyMode,
   onOpenVpnApp,
@@ -132,11 +125,7 @@ export function TitleBar({
         if ((e.target as HTMLElement).closest('button, input, a')) return;
         handleToggleMaximize();
       }}
-      className="relative z-20 flex h-12 shrink-0 items-center justify-between gap-2 border-b px-4 select-none"
-      style={{
-        background: 'var(--topbar-bg)',
-        borderColor: 'var(--divider)',
-      }}
+      className="relative z-20 flex h-[50px] shrink-0 items-center justify-between gap-2 bg-transparent px-5 pt-1 select-none"
     >
       {/* Left: Brand Identity */}
       <div data-tauri-drag-region className="flex min-w-0 items-center gap-2.5">
@@ -214,7 +203,7 @@ export function TitleBar({
         </button>
       </div>
 
-      {/* Right: Proxy + Theme Switch + Hide All + Native Window Controls */}
+      {/* Right: Proxy + Theme Switch + Native Window Controls */}
       <div className="flex shrink-0 items-center gap-1.5">
         <ProxyPill
           status={proxyStatus}
@@ -229,22 +218,11 @@ export function TitleBar({
         <button
           type="button"
           onClick={onCycleTheme}
-          title={`当前样式：${themeMeta.label}（点击一键切换：云母玻璃 / 浅色晨雾）`}
+          title={`当前样式：${themeMeta.label}（点击一键切换：极光液态玻璃 / 晴空冰雾玻璃）`}
           className="spatial-pill inline-flex cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium transition"
         >
           <ThemeIcon className="h-3.5 w-3.5 text-indigo-400" />
           <span className="hidden sm:inline">{themeMeta.label}</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={onHideAll}
-          disabled={hidingAll}
-          title={hideShortcut ? `隐藏全部窗口 (${hideShortcut})` : '隐藏全部窗口'}
-          className="spatial-pill inline-flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium transition hover:!border-rose-400/50 hover:!bg-rose-500/20 disabled:opacity-50"
-        >
-          <EyeOff className="h-3.5 w-3.5" />
-          <span className="hidden lg:inline">一键隐藏</span>
         </button>
 
         {/* Compact mobile action buttons */}
@@ -268,8 +246,7 @@ export function TitleBar({
             onClick={handleMinimize}
             title="最小化"
             aria-label="最小化"
-            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg transition hover:bg-white/10"
-            style={{ color: 'var(--text-muted)' }}
+            className="win-control-btn flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg transition"
           >
             <Minus className="h-3.5 w-3.5" />
           </button>
@@ -278,8 +255,7 @@ export function TitleBar({
             onClick={handleToggleMaximize}
             title={maximized ? '还原窗口' : '最大化窗口'}
             aria-label={maximized ? '还原窗口' : '最大化窗口'}
-            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg transition hover:bg-white/10"
-            style={{ color: 'var(--text-muted)' }}
+            className="win-control-btn flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg transition"
           >
             {maximized ? <Minimize2 className="h-3 w-3" /> : <Maximize2 className="h-3 w-3" />}
           </button>
@@ -288,8 +264,7 @@ export function TitleBar({
             onClick={handleCloseToTray}
             title="隐藏到系统托盘"
             aria-label="隐藏到系统托盘"
-            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg transition hover:bg-rose-600 hover:text-white"
-            style={{ color: 'var(--text-muted)' }}
+            className="win-control-btn flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg transition hover:!bg-rose-600 hover:!text-white"
           >
             <X className="h-3.5 w-3.5" />
           </button>

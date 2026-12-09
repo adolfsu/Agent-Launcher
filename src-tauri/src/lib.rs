@@ -293,6 +293,7 @@ async fn delete_agent(app: AppHandle, id: String) -> Result<LauncherConfig, Stri
             for folder in &mut cfg.folders {
                 folder.agent_ids.retain(|aid| aid != &id);
             }
+            cfg.stop_all_whitelist.retain(|aid| aid != &id);
             if cfg.proxy_config.vpn_agent_id.as_deref() == Some(id.as_str()) {
                 cfg.proxy_config.vpn_agent_id = None;
             }
@@ -308,6 +309,22 @@ fn toggle_pin(state: State<AppState>, id: String) -> Result<LauncherConfig, Stri
         if let Some(agent) = cfg.agents.iter_mut().find(|a| a.id == id) {
             agent.pinned = !agent.pinned;
         }
+    })
+}
+
+#[tauri::command]
+fn toggle_stop_whitelist(state: State<AppState>, id: String) -> Result<LauncherConfig, String> {
+    state.change(|cfg| {
+        if cfg.stop_all_whitelist.iter().any(|existing| existing == &id) {
+            cfg.stop_all_whitelist.retain(|existing| existing != &id);
+        } else if cfg.agents.iter().any(|a| a.id == id) {
+            cfg.stop_all_whitelist.push(id);
+        }
+        let cleaned = models::normalize_stop_whitelist(
+            std::mem::take(&mut cfg.stop_all_whitelist),
+            &cfg.agents,
+        );
+        cfg.stop_all_whitelist = cleaned;
     })
 }
 
@@ -679,6 +696,7 @@ fn update_settings(
     autostart: bool,
     auto_check_update: Option<bool>,
     proxy_config: Option<ProxyConfig>,
+    stop_all_whitelist: Option<Vec<String>>,
 ) -> Result<LauncherConfig, String> {
     let mut cfg = state.config.lock().unwrap();
     let normalize = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
@@ -689,6 +707,9 @@ fn update_settings(
     }
     if let Some(auto) = auto_check_update {
         next.auto_check_update = auto;
+    }
+    if let Some(whitelist) = stop_all_whitelist {
+        next.stop_all_whitelist = models::normalize_stop_whitelist(whitelist, &next.agents);
     }
     next.toggle_shortcut = normalize(shortcut);
     next.hide_shortcut = normalize(hide_shortcut);
@@ -1224,6 +1245,7 @@ pub fn run() {
             upsert_agent,
             delete_agent,
             toggle_pin,
+            toggle_stop_whitelist,
             update_scan_dirs,
             get_autostart_enabled,
             update_settings,
