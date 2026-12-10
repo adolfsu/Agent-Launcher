@@ -1,5 +1,6 @@
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
+  BookOpen,
   Maximize2,
   Minimize2,
   Minus,
@@ -26,6 +27,7 @@ interface TitleBarProps {
   proxyBusy: boolean;
   onCycleTheme: () => void;
   onOpenScan: () => void;
+  onOpenSkills: () => void;
   onOpenAdd: () => void;
   onOpenSettings: () => void;
   onOpenUpdate: () => void;
@@ -44,6 +46,7 @@ export function TitleBar({
   proxyBusy,
   onCycleTheme,
   onOpenScan,
+  onOpenSkills,
   onOpenAdd,
   onOpenSettings,
   onOpenUpdate,
@@ -173,6 +176,15 @@ export function TitleBar({
 
       {/* Center: Compact Action Pills */}
       <div className="hidden items-center gap-1.5 md:flex">
+        <button
+          type="button"
+          onClick={onOpenSkills}
+          title="Agent 技能装备库 (检测、整理与一键注入)"
+          className="spatial-pill inline-flex cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium transition"
+        >
+          <BookOpen className="h-3.5 w-3.5 text-amber-400" />
+          <span>技能库</span>
+        </button>
         <button
           type="button"
           onClick={onOpenScan}

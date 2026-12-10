@@ -1,4 +1,5 @@
 import {
+  BookOpen,
   Eye,
   EyeOff,
   FolderInput,
@@ -41,6 +42,7 @@ interface SpatialTileProps {
   onTogglePin: (agent: AgentEntry) => void;
   onToggleWhitelist?: (agent: AgentEntry) => void;
   onEdit: (agent: AgentEntry) => void;
+  onManageSkills?: (agent: AgentEntry) => void;
   onDelete: (agent: AgentEntry) => void;
   onOpenFolder: (agent: AgentEntry) => void;
   onMoveToFolder?: (agentId: string, folderId: string | null) => void;
@@ -77,6 +79,7 @@ export function SpatialTile({
   onTogglePin,
   onToggleWhitelist,
   onEdit,
+  onManageSkills,
   onDelete,
   onOpenFolder,
   onMoveToFolder,
@@ -475,6 +478,20 @@ export function SpatialTile({
             )}
 
             <div className="my-1 h-px" style={{ background: 'var(--divider)' }} />
+
+            {onManageSkills && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  onManageSkills(agent);
+                }}
+                className="flex w-full cursor-pointer items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-amber-300 hover:bg-amber-500/15"
+              >
+                <BookOpen className="h-3.5 w-3.5" />
+                管理技能 (Skills)
+              </button>
+            )}
 
             <button
               type="button"

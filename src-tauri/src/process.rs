@@ -164,8 +164,14 @@ fn matches_agent_process(agent: &AgentEntry, proc_name: &str, proc_exe: &str) ->
         if target.is_absolute() && lower_target.ends_with(".exe") {
             // Unreadable or unrelated images must never enter the name-only stop list.
             let image = Path::new(&lower_proc_exe);
+            // The Doubao shortcut starts a bootstrapper alongside its app directory.
+            let doubao = agent.signature_id.as_deref() == Some("doubao")
+                && target.ends_with("doubao.exe")
+                && target
+                    .parent()
+                    .is_some_and(|dir| image == dir.join(r"app\doubao.exe"));
             return !lower_proc_exe.is_empty()
-                && (squirrel_image(target, image) || workbuddy_image(target, image));
+                && (doubao || squirrel_image(target, image) || workbuddy_image(target, image));
         }
     }
 
@@ -609,6 +615,27 @@ mod tests {
             r"c:/Apps/Editor/app-1.2.3/Editor.exe",
         ] {
             assert!(matches_agent_process(&editor, "editor.exe", path), "{path}");
+        }
+    }
+
+    #[test]
+    fn doubao_recognizes_its_browser_process_within_the_same_installation() {
+        let entry = AgentEntry {
+            kind: AgentKind::Desktop,
+            launch_mode: LaunchMode::Executable,
+            ..native_cli("doubao", r"D:\Software\Doubao\Doubao.exe", "Doubao.exe")
+        };
+        assert!(matches_agent_process(
+            &entry,
+            "Doubao.exe",
+            r"D:\Software\Doubao\app\Doubao.exe"
+        ));
+        for other in [
+            r"C:\Other\app\Doubao.exe",
+            r"D:\Software\Doubao\app\Doubao_proxy.exe",
+            r"D:\Software\DoubaoIME\Doubao.exe",
+        ] {
+            assert!(!matches_agent_process(&entry, "Doubao.exe", other));
         }
     }
 

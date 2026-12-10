@@ -12,7 +12,7 @@
   - 自动扫描 Windows **开始菜单快捷方式（`.lnk`）**、**Microsoft Store 应用（Appx）**、**系统 `PATH` 命令** 以及 **自定义软件安装目录**。
   - 首次启动自动导入检测到的 Agent，后续新装工具也可随时点击「扫描本机」增量导入。
 - **内置主流 Agent 特征库**
-  - **桌面端 / AI IDE**：Antigravity、Claude Desktop、Codex (Microsoft Store)、Cursor、Windsurf、Trae、Kiro、WorkBuddy、DeepSeek Harness、Cherry Studio、LM Studio、AnythingLLM
+  - **桌面端 / AI IDE**：Antigravity、Claude Desktop、Codex (Microsoft Store)、Cursor、Windsurf、Trae、TRAE CN、豆包、Kiro、WorkBuddy、DeepSeek Harness、Cherry Studio、LM Studio、AnythingLLM
   - **CLI 终端类**：Claude Code (`claude`)、Antigravity CLI (`agy`)、Codex CLI (`codex`)、Gemini CLI (`gemini`)、OpenCode、Aider、Qwen Code
   - **本地服务类**：Ollama、OpenClaw
 - **手动添加与自定义**

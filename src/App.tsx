@@ -20,6 +20,7 @@ import { FolderModal } from './components/FolderModal';
 import { FolderTile } from './components/FolderTile';
 import { ScanModal } from './components/ScanModal';
 import { SettingsModal } from './components/SettingsModal';
+import { SkillsModal } from './components/SkillsModal';
 import { SpatialTile } from './components/SpatialTile';
 import { TitleBar } from './components/TitleBar';
 import { UpdateModal } from './components/UpdateModal';
@@ -119,6 +120,8 @@ export function App() {
 
   const [showScan, setShowScan] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [showSkills, setShowSkills] = useState(false);
+  const [skillsTargetSignatureId, setSkillsTargetSignatureId] = useState<string | null>(null);
   const [configReady, setConfigReady] = useState(false);
   const [configWarning, setConfigWarning] = useState<string | null>(null);
 
@@ -253,6 +256,7 @@ export function App() {
   const anyModalOpen =
     showScan ||
     showSettings ||
+    showSkills ||
     editingAgent !== undefined ||
     cliTarget !== null ||
     openFolderId !== null ||
@@ -749,6 +753,10 @@ export function App() {
       onTogglePin={handleTogglePin}
       onToggleWhitelist={(a) => void handleToggleStopWhitelist(a)}
       onEdit={(a) => setEditingAgent(a)}
+      onManageSkills={(a) => {
+        setSkillsTargetSignatureId(a.signature_id ?? null);
+        setShowSkills(true);
+      }}
       onDelete={handleDelete}
       onOpenFolder={handleOpenFolder}
       onMoveToFolder={handleMoveToFolder}
@@ -779,6 +787,10 @@ export function App() {
         proxyBusy={proxyBusy}
         onCycleTheme={handleCycleTheme}
         onOpenScan={() => setShowScan(true)}
+        onOpenSkills={() => {
+          setSkillsTargetSignatureId(null);
+          setShowSkills(true);
+        }}
         onOpenAdd={() => setEditingAgent(null)}
         onOpenSettings={() => setShowSettings(true)}
         onOpenUpdate={updates.openPrompt}
@@ -1261,6 +1273,17 @@ export function App() {
             void refreshProxyStatus();
           }}
           onClose={() => setShowSettings(false)}
+        />
+      )}
+
+      {showSkills && (
+        <SkillsModal
+          initialFilterAgentSignatureId={skillsTargetSignatureId}
+          onNotice={(msg, isErr) => showNotice(msg, isErr)}
+          onClose={() => {
+            setShowSkills(false);
+            setSkillsTargetSignatureId(null);
+          }}
         />
       )}
 

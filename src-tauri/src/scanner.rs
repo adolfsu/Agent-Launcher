@@ -373,6 +373,66 @@ mod tests {
     }
 
     #[test]
+    fn doubao_and_both_trae_editions_have_independent_launch_entries() {
+        let candidates = match_candidates(
+            vec![
+                item("lnk", "豆包", r"D:\Apps\Doubao\Doubao.exe"),
+                item("dir", "Doubao", r"D:\Apps\Doubao\Doubao.exe"),
+                item("dir", "豆包输入法", r"D:\Apps\DoubaoIME\DoubaoIME.exe"),
+                item("dir", "豆包", r"D:\Apps\Doubao\app\Doubao_proxy.exe"),
+                item("lnk", "Trae", r"C:\Editors\Trae\Trae.exe"),
+                item("lnk", "TRAE CN", r"C:\Editors\Trae CN\Trae CN.exe"),
+            ],
+            &[],
+        );
+        let ids: HashSet<_> = candidates
+            .iter()
+            .filter_map(|c| c.signature_id.as_deref())
+            .collect();
+        assert_eq!(ids, HashSet::from(["doubao", "trae-cn", "trae"]));
+        assert_eq!(candidates.len(), 3);
+        assert!(candidates
+            .iter()
+            .all(|c| c.launch_mode == LaunchMode::Executable));
+    }
+
+    #[test]
+    #[ignore = "read-only smoke check on a machine with WorkBuddy, DeepSeek Harness, Doubao and TRAE CN installed"]
+    fn local_windows_app_and_skill_discovery() {
+        let config: crate::models::LauncherConfig =
+            serde_json::from_reader(std::fs::File::open(crate::storage::config_path()).unwrap())
+                .unwrap();
+        let apps = scan_agents(&config.scan_dirs, &config.agents).unwrap();
+        for id in ["workbuddy", "deepseek-harness", "doubao", "trae-cn"] {
+            let app = apps
+                .candidates
+                .iter()
+                .find(|c| c.signature_id.as_deref() == Some(id))
+                .unwrap();
+            assert!(std::path::Path::new(&app.executable_path).is_file());
+            println!("{} | {} | {}", app.name, app.source, app.executable_path);
+        }
+        let library = crate::skills::translations::scan_library().unwrap();
+        assert!(library.translation_error.is_none());
+        let mut counts = std::collections::BTreeMap::new();
+        for entry in &library.skills {
+            for source in &entry.skill.sources {
+                assert!(std::path::Path::new(&source.path)
+                    .join("SKILL.md")
+                    .is_file());
+                *counts.entry(source.agent_name.as_str()).or_insert(0) += 1;
+            }
+        }
+        println!(
+            "{} distinct skills, sources {counts:?}",
+            library.skills.len()
+        );
+        for name in ["Codex", "WorkBuddy", "DeepSeek Harness"] {
+            assert!(counts[name] > 0);
+        }
+    }
+
+    #[test]
     fn excludes_package_helpers_and_other_publishers() {
         let entries = match_candidates(
             vec![

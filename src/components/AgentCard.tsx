@@ -1,4 +1,5 @@
 import {
+  BookOpen,
   FolderOpen,
   Eye,
   EyeOff,
@@ -32,6 +33,7 @@ interface AgentCardProps {
   onWindow: (agent: AgentEntry, show: boolean) => void;
   onTogglePin: (agent: AgentEntry) => void;
   onEdit: (agent: AgentEntry) => void;
+  onManageSkills?: (agent: AgentEntry) => void;
   onDelete: (agent: AgentEntry) => void;
   onOpenFolder: (agent: AgentEntry) => void;
 }
@@ -56,6 +58,7 @@ export function AgentCard({
   onWindow,
   onTogglePin,
   onEdit,
+  onManageSkills,
   onDelete,
   onOpenFolder,
 }: AgentCardProps) {
@@ -268,6 +271,15 @@ export function AgentCard({
               className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200"
             >
               <FolderOpen className="h-3.5 w-3.5" />
+            </button>
+          )}
+          {onManageSkills && (
+            <button
+              onClick={() => onManageSkills(agent)}
+              title="管理技能 (Skills)"
+              className="rounded-lg p-1.5 text-amber-400 transition hover:bg-amber-500/15 hover:text-amber-300"
+            >
+              <BookOpen className="h-3.5 w-3.5" />
             </button>
           )}
           <button

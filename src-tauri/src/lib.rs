@@ -13,6 +13,81 @@ mod storage;
 mod store_app;
 mod updater;
 mod windows;
+pub mod skills;
+
+pub mod skill_commands {
+    use crate::skills::{
+        self,
+        models::{SkillInjectResult, SkillItem},
+        translations::{ImportResult, SkillLibrary},
+    };
+
+    #[tauri::command]
+    pub async fn cmd_scan_skills() -> Result<Vec<SkillItem>, String> {
+        tauri::async_runtime::spawn_blocking(skills::scanner::scan_skills)
+            .await
+            .map_err(|e| e.to_string())?
+    }
+
+    #[tauri::command]
+    pub async fn cmd_scan_skill_library() -> Result<SkillLibrary, String> {
+        tauri::async_runtime::spawn_blocking(skills::translations::scan_library)
+            .await
+            .map_err(|e| e.to_string())?
+    }
+
+    #[tauri::command]
+    pub async fn cmd_import_skill_translations(text: String) -> Result<ImportResult, String> {
+        tauri::async_runtime::spawn_blocking(move || skills::translations::import_translations(&text))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+
+    #[tauri::command]
+    pub async fn cmd_inject_skill(
+        skill_id: String,
+        agent_signature_ids: Vec<String>,
+    ) -> Result<Vec<SkillInjectResult>, String> {
+        tauri::async_runtime::spawn_blocking(move || {
+            skills::injector::inject_skill(&skill_id, &agent_signature_ids)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    #[tauri::command]
+    pub async fn cmd_unlink_skill(
+        skill_id: String,
+        agent_signature_ids: Vec<String>,
+    ) -> Result<Vec<SkillInjectResult>, String> {
+        tauri::async_runtime::spawn_blocking(move || {
+            skills::injector::unlink_skill(&skill_id, &agent_signature_ids)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    #[tauri::command]
+    pub async fn cmd_inject_all_skills() -> Result<Vec<SkillInjectResult>, String> {
+        tauri::async_runtime::spawn_blocking(skills::injector::inject_all_to_detected_agents)
+            .await
+            .map_err(|e| e.to_string())?
+    }
+
+    #[tauri::command]
+    pub async fn cmd_open_skill_folder(skill_id: String, source_path: Option<String>) -> Result<(), String> {
+        tauri::async_runtime::spawn_blocking(move || skills::open_skill_folder(&skill_id, source_path.as_deref()))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+
+    #[tauri::command]
+    pub async fn cmd_open_central_skills_folder() -> Result<(), String> {
+        tauri::async_runtime::spawn_blocking(skills::open_central_skills_folder)
+            .await
+            .map_err(|e| e.to_string())?
+    }
+}
 
 use models::{
     AgentEntry, AgentFolder, AgentStatus, LauncherConfig, ProxyConfig, ProxyStatus, ScanCandidate,
@@ -1241,6 +1316,14 @@ pub fn run() {
             shortcut_warning,
             scan_system,
             scan_system_report,
+            skill_commands::cmd_scan_skills,
+            skill_commands::cmd_scan_skill_library,
+            skill_commands::cmd_import_skill_translations,
+            skill_commands::cmd_inject_skill,
+            skill_commands::cmd_unlink_skill,
+            skill_commands::cmd_inject_all_skills,
+            skill_commands::cmd_open_skill_folder,
+            skill_commands::cmd_open_central_skills_folder,
             import_candidates,
             upsert_agent,
             delete_agent,
