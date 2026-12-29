@@ -9,7 +9,9 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 use sysinfo::{Process, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+mod idle;
+use idle::ActivityHistory;
+pub(crate) use idle::IdleStopResult;
 use windows_sys::Win32::System::Threading::{
     GetProcessIoCounters, OpenProcess, IO_COUNTERS, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -234,7 +236,7 @@ fn codex_version_path(path: &Path, root: &Path) -> bool {
         })
 }
 
-fn installed_codex_cli(agent: &AgentEntry) -> Option<PathBuf> {
+pub(crate) fn installed_codex_cli(agent: &AgentEntry) -> Option<PathBuf> {
     if agent.signature_id.as_deref() != Some("codex-cli")
         || agent.launch_mode != LaunchMode::CliTerminal
     {
@@ -261,16 +263,11 @@ fn replacement_codex_path(
             std::fs::read_dir(root)
                 .ok()?
                 .flatten()
+                .take(64)
                 .map(|e| e.path().join("codex.exe"))
                 .filter(|p| codex_version_path(p, root) && p.is_file())
                 .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
         })
-}
-
-pub(crate) fn refresh_codex_path(agent: &mut AgentEntry) {
-    if let Some(path) = installed_codex_cli(agent) {
-        agent.executable_path = path.to_string_lossy().into_owned();
-    }
 }
 
 pub(crate) fn cli_target_key(agent: &AgentEntry) -> String {
@@ -314,8 +311,7 @@ fn status_for(sys: &System, agent: &AgentEntry) -> AgentStatus {
     if matching.launch_mode == LaunchMode::CliTerminal
         || matching.launch_mode == LaunchMode::Executable
     {
-        let path =
-            installed_codex_cli(agent).unwrap_or_else(|| PathBuf::from(&agent.executable_path));
+        let path = PathBuf::from(&agent.executable_path);
         if path.is_absolute() {
             matching.executable_path = path
                 .canonicalize()
@@ -380,6 +376,7 @@ fn status_for(sys: &System, agent: &AgentEntry) -> AgentStatus {
         activity: ActivityState::Idle,
         cpu_percent: 0.0,
         io_kbps: 0,
+        idle_token: None,
     }
 }
 
@@ -387,26 +384,6 @@ pub fn get_agent_statuses(agents: &[AgentEntry]) -> Vec<AgentStatus> {
     let mut sys = System::new();
     refresh(&mut sys);
     agents.iter().map(|agent| status_for(&sys, agent)).collect()
-}
-
-fn process_io_bytes(pid: u32) -> u64 {
-    unsafe {
-        let handle: HANDLE = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return 0;
-        }
-        let mut counters = std::mem::zeroed::<IO_COUNTERS>();
-        let ok = GetProcessIoCounters(handle, &mut counters);
-        CloseHandle(handle);
-        if ok != 0 {
-            counters
-                .ReadTransferCount
-                .saturating_add(counters.WriteTransferCount)
-                .saturating_add(counters.OtherTransferCount)
-        } else {
-            0
-        }
-    }
 }
 
 fn is_active_worker_child(name: &str) -> bool {
@@ -436,34 +413,6 @@ fn is_active_worker_child(name: &str) -> bool {
             | "ninja.exe"
             | "curl.exe"
     )
-}
-
-#[derive(Default)]
-struct ActivityHistory {
-    prev_io_bytes: u64,
-    prev_sample: Option<Instant>,
-    consecutive_active: u8,
-    consecutive_idle: u8,
-    state: ActivityState,
-}
-
-impl ActivityHistory {
-    fn update(&mut self, sample_active: bool) -> ActivityState {
-        if sample_active {
-            self.consecutive_active = self.consecutive_active.saturating_add(1);
-            self.consecutive_idle = 0;
-            if self.consecutive_active >= 2 {
-                self.state = ActivityState::Busy;
-            }
-        } else {
-            self.consecutive_idle = self.consecutive_idle.saturating_add(1);
-            self.consecutive_active = 0;
-            if self.consecutive_idle >= 2 {
-                self.state = ActivityState::Idle;
-            }
-        }
-        self.state
-    }
 }
 
 pub struct StatusMonitor {
@@ -538,26 +487,10 @@ impl StatusMonitor {
                         .filter_map(|p| pid_cpu.get(p))
                         .copied()
                         .sum();
-                    let io_total: u64 = tree_pids.iter().map(|p| process_io_bytes(*p)).sum();
-
                     let entry = self.history.entry(agent.id.clone()).or_default();
-                    let io_kbps = if let Some(prev_at) = entry.prev_sample {
-                        let elapsed = now.saturating_duration_since(prev_at).as_secs_f64();
-                        if elapsed >= 0.2 {
-                            let delta = io_total.saturating_sub(entry.prev_io_bytes);
-                            ((delta as f64 / elapsed) / 1024.0) as u64
-                        } else {
-                            0
-                        }
-                    } else {
-                        0
-                    };
-                    entry.prev_io_bytes = io_total;
-                    entry.prev_sample = Some(now);
-
-                    let sample_active = cpu_sum >= 4.0 || io_kbps >= 24 || has_worker_child;
-                    let state = entry.update(sample_active);
-                    ((state), (cpu_sum * 10.0).round() / 10.0, io_kbps)
+                    let (state, io_kbps) = entry.sample(&tree_pids, now, cpu_sum, has_worker_child);
+                    status.idle_token.clone_from(&entry.token);
+                    (state, (cpu_sum * 10.0).round() / 10.0, io_kbps)
                 };
 
                 status.activity = activity;
@@ -566,429 +499,6 @@ impl StatusMonitor {
                 status
             })
             .collect()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::models::AgentKind;
-
-    fn native_cli(signature: &str, executable: &str, name: &str) -> AgentEntry {
-        AgentEntry {
-            id: signature.into(),
-            name: signature.into(),
-            signature_id: Some(signature.into()),
-            kind: AgentKind::Cli,
-            launch_mode: LaunchMode::CliTerminal,
-            executable_path: executable.into(),
-            args: String::new(),
-            working_dir: None,
-            process_names: vec![name.into()],
-            description: String::new(),
-            tags: vec![],
-            pinned: false,
-            is_auto_detected: true,
-        }
-    }
-
-    #[test]
-    fn desktop_absolute_path_excludes_other_installations_and_unreadable_images() {
-        let mut editor = native_cli("editor", r"C:\Apps\Editor\editor.exe", "editor.exe");
-        editor.kind = AgentKind::Desktop;
-        editor.launch_mode = LaunchMode::Executable;
-        for path in [
-            r"D:\Other\editor.exe",
-            "",
-            r"C:\Apps\Editor2\app-1\editor.exe",
-            r"C:\Apps\Editor\tools\editor.exe",
-            r"C:\Apps\Editor\app-1\helper\editor.exe",
-            r"C:\Apps\Editor\app-1\helper.exe",
-        ] {
-            assert!(
-                !matches_agent_process(&editor, "editor.exe", path),
-                "{path}"
-            );
-        }
-        for path in [
-            r"\\?\C:\APPS\Editor\editor.exe",
-            r"c:/Apps/Editor/app-1.2.3/Editor.exe",
-        ] {
-            assert!(matches_agent_process(&editor, "editor.exe", path), "{path}");
-        }
-    }
-
-    #[test]
-    fn doubao_recognizes_its_browser_process_within_the_same_installation() {
-        let entry = AgentEntry {
-            kind: AgentKind::Desktop,
-            launch_mode: LaunchMode::Executable,
-            ..native_cli("doubao", r"D:\Software\Doubao\Doubao.exe", "Doubao.exe")
-        };
-        assert!(matches_agent_process(
-            &entry,
-            "Doubao.exe",
-            r"D:\Software\Doubao\app\Doubao.exe"
-        ));
-        for other in [
-            r"C:\Other\app\Doubao.exe",
-            r"D:\Software\Doubao\app\Doubao_proxy.exe",
-            r"D:\Software\DoubaoIME\Doubao.exe",
-        ] {
-            assert!(!matches_agent_process(&entry, "Doubao.exe", other));
-        }
-    }
-
-    #[test]
-    fn workbuddy_follows_its_bootstrap_to_its_own_versioned_runtime() {
-        let entry = AgentEntry {
-            kind: AgentKind::Desktop,
-            launch_mode: LaunchMode::Executable,
-            ..native_cli(
-                "workbuddy",
-                r"D:\Software\WorkBuddy\WorkBuddy.exe",
-                "WorkBuddy.exe",
-            )
-        };
-        let matches = |path: &str| {
-            let name = Path::new(path).file_name().unwrap().to_str().unwrap();
-            matches_agent_process(&entry, name, path)
-        };
-        for image in [
-            r"D:\Software\WorkBuddy\WorkBuddy.exe",
-            r"D:\Software\WorkBuddy\versions\5.12.3\WorkBuddy-app.exe",
-            r"\\?\D:\SOFTWARE\WorkBuddy\versions\6.0.0-beta.1\WorkBuddy-App.exe",
-        ] {
-            assert!(matches(image), "{image}");
-        }
-        for image in [
-            r"D:\Software\WorkBuddy-Other\versions\5.12.3\WorkBuddy-app.exe",
-            r"C:\Software\WorkBuddy\versions\5.12.3\WorkBuddy-app.exe",
-            r"D:\Software\WorkBuddy\WorkBuddy-app.exe",
-            r"D:\Software\WorkBuddy\versions\tools\WorkBuddy-app.exe",
-            r"D:\Software\WorkBuddy\versions\5.12.3\tools\WorkBuddy-app.exe",
-            r"D:\Software\WorkBuddy\versions\5.12.3\node.exe",
-            r"D:\Software\WorkBuddy\versions\5.12.3\sandbox-center.exe",
-        ] {
-            assert!(!matches(image), "{image}");
-        }
-        assert!(!matches_agent_process(&entry, "WorkBuddy-app.exe", ""));
-    }
-
-    #[test]
-    fn explicit_working_dir_must_be_a_directory() {
-        let temp = tempfile::tempdir().unwrap();
-        let valid = temp.path().to_str().unwrap();
-        let file = temp.path().join("file");
-        std::fs::write(&file, b"").unwrap();
-        for bad in [file, temp.path().join("missing")] {
-            let bad = bad.to_str().unwrap();
-            assert_eq!(
-                working_directory(Some(bad), Some(valid)).unwrap_err(),
-                format!("工作目录不存在或不是有效文件夹：{bad}")
-            );
-        }
-        assert_eq!(
-            working_directory(Some(&format!(" {valid} ")), None)
-                .unwrap()
-                .as_deref(),
-            Some(valid)
-        );
-        for empty in [None, Some("  ")] {
-            assert_eq!(
-                working_directory(empty, Some(valid)).unwrap().as_deref(),
-                Some(valid)
-            );
-            assert_eq!(
-                working_directory(empty, Some(r".\nonexistent-saved-dir")).unwrap(),
-                working_directory(None, None).unwrap()
-            );
-        }
-    }
-
-    #[test]
-    fn windows_argument_quotes_and_backslashes() {
-        for (input, expected) in [
-            (
-                r#"--profile "C:\My Data\Profile 1""#,
-                vec!["--profile", r"C:\My Data\Profile 1"],
-            ),
-            (
-                r#"--dir="C:\Program Files\Demo""#,
-                vec![r"--dir=C:\Program Files\Demo"],
-            ),
-            (r"C:\Users\demo\file.txt", vec![r"C:\Users\demo\file.txt"]),
-            (
-                r#""C:\My Dir\\" plain\ \"quoted\" """#,
-                vec![r"C:\My Dir\", r"plain\", "\"quoted\"", ""],
-            ),
-            ("\t \"\"  例子", vec!["", "例子"]),
-            ("", vec![]),
-        ] {
-            assert_eq!(parse_windows_args(input).unwrap(), expected, "{input}");
-        }
-        for input in [r#"--bad "unclosed"#, r#"""#, r#""C:\My Dir\""#] {
-            assert_eq!(
-                parse_windows_args(input).unwrap_err(),
-                "启动参数中存在未闭合的双引号，请检查配置"
-            );
-        }
-    }
-
-    #[test]
-    fn claude_cli_excludes_desktop_and_its_bundled_cli() {
-        let cli = native_cli(
-            "claude-code",
-            r"D:\Software\Claude Code\claude.exe",
-            "claude.exe",
-        );
-        for path in [
-            r"C:\Users\user\AppData\Local\AnthropicClaude\app-18.35363.2\claude.exe",
-            r"C:\Users\user\AppData\Local\Claude-3p\claude-code\2.1.335\b4d854cb6e07\claude.exe",
-            "",
-        ] {
-            assert!(!matches_agent_process(&cli, "claude.exe", path), "{path}");
-        }
-        assert!(matches_agent_process(
-            &cli,
-            "claude.exe",
-            &cli.executable_path
-        ));
-    }
-
-    #[test]
-    fn agy_cli_excludes_same_named_binary_in_another_installation() {
-        let cli = native_cli(
-            "antigravity-cli",
-            r"D:\Software\Google Antigravity CLI\agy.exe",
-            "agy.exe",
-        );
-        assert!(!matches_agent_process(
-            &cli,
-            "agy.exe",
-            r"C:\Programs\Antigravity\resources\agy.exe"
-        ));
-        assert!(!matches_agent_process(&cli, "agy.exe", ""));
-        assert!(matches_agent_process(&cli, "agy.exe", &cli.executable_path));
-    }
-
-    #[test]
-    fn native_cli_paths_accept_windows_prefix_case_and_separators() {
-        let cli = native_cli(
-            "claude-code",
-            r"\\?\D:\Software\Claude Code\claude.exe",
-            "claude.exe",
-        );
-        assert!(matches_agent_process(
-            &cli,
-            "CLAUDE.EXE",
-            "d:/software/claude code/CLAUDE.EXE"
-        ));
-    }
-
-    #[test]
-    fn manually_added_native_cli_also_uses_its_path() {
-        let mut cli = native_cli("custom", r"D:\Tools\agy.exe", "agy.exe");
-        cli.signature_id = None;
-        assert!(!matches_agent_process(&cli, "agy.exe", r"C:\Other\agy.exe"));
-        assert!(matches_agent_process(&cli, "agy.exe", &cli.executable_path));
-    }
-
-    #[test]
-    fn codex_cli_targets_only_the_terminal_pid_at_the_shared_exe_path() {
-        let cli = native_cli(
-            "codex-cli",
-            r"C:\OpenAI\Codex\bin\hash\codex.exe",
-            "codex.exe",
-        );
-        let desktop = (
-            OsStr::new("ChatGPT.exe"),
-            Some(Path::new(
-                r"C:\Program Files\WindowsApps\OpenAI.Codex_1_x64__id\app\ChatGPT.exe",
-            )),
-        );
-        let shell = (OsStr::new("pwsh.exe"), None);
-        let wrapper = (OsStr::new("node.exe"), None);
-        let processes = [
-            (101, vec![desktop]),                 // observed desktop app-server
-            (102, vec![wrapper, desktop]),        // desktop service behind a wrapper
-            (103, vec![wrapper, shell, desktop]), // CLI in a terminal opened from Desktop
-            (104, vec![shell]),                   // regular terminal session
-        ];
-        let target_pids: Vec<_> = processes
-            .into_iter()
-            .filter_map(|(pid, parents)| {
-                matches_process_with_ancestors(
-                    &cli,
-                    "codex.exe",
-                    &cli.executable_path,
-                    parents.into_iter(),
-                )
-                .then_some(pid)
-            })
-            .collect();
-        assert_eq!(target_pids, [103, 104]);
-    }
-
-    #[test]
-    fn codex_desktop_does_not_claim_a_terminal_cli_inside_the_store_package() {
-        let mut desktop = native_cli("codex-desktop", CODEX_DESKTOP_APPX, "ChatGPT.exe");
-        desktop.kind = AgentKind::Desktop;
-        desktop.launch_mode = LaunchMode::Appx;
-        assert!(matches_agent_process(
-            &desktop,
-            "ChatGPT.exe",
-            r"C:\WindowsApps\OpenAI.Codex_1\app\ChatGPT.exe"
-        ));
-        assert!(!matches_agent_process(
-            &desktop,
-            "codex.exe",
-            r"C:\WindowsApps\OpenAI.Codex_1\app\resources\codex.exe"
-        ));
-    }
-
-    #[test]
-    fn claude_desktop_still_matches_its_versioned_installation() {
-        let mut desktop = native_cli(
-            "claude-desktop",
-            r"C:\Users\user\AppData\Local\AnthropicClaude\claude.exe",
-            "claude.exe",
-        );
-        desktop.kind = AgentKind::Desktop;
-        desktop.launch_mode = LaunchMode::Executable;
-        assert!(matches_agent_process(
-            &desktop,
-            "claude.exe",
-            r"C:\Users\user\AppData\Local\AnthropicClaude\app-18.35363.2\claude.exe"
-        ));
-        assert!(!matches_agent_process(
-            &desktop,
-            "claude.exe",
-            r"D:\Software\Claude Code\claude.exe"
-        ));
-    }
-
-    #[test]
-    fn claude_store_desktop_and_cli_claim_distinct_processes() {
-        let cli = native_cli("claude-code", "claude.cmd", "claude.exe");
-        let mut desktop = native_cli("claude-desktop", CLAUDE_DESKTOP_APPX, "claude.exe");
-        desktop.kind = AgentKind::Desktop;
-        desktop.launch_mode = LaunchMode::Appx;
-        let image = r"\\?\C:\Program Files\WindowsApps\Claude_18.35363.2.0_x64__pzs8sxrjxfjjc\app\Claude.exe";
-        let cli_image = r"D:\Tools\ClaudeCode\claude.exe";
-        assert!(!matches_agent_process(&cli, "Claude.exe", image));
-        assert!(matches_agent_process(&cli, "claude.exe", cli_image));
-        for signature in [Some("claude-desktop".to_string()), None] {
-            desktop.signature_id = signature;
-            assert!(matches_agent_process(&desktop, "Claude.exe", image));
-            assert!(!matches_agent_process(&desktop, "claude.exe", cli_image));
-            assert!(!matches_agent_process(&desktop, "claude.exe", ""));
-            assert!(!matches_agent_process(
-                &desktop,
-                "claude.exe",
-                r"C:\WindowsApps\Claude_18_x64__pzs8sxrjxfjjc\app\resources\claude.exe"
-            ));
-        }
-    }
-
-    #[test]
-    fn activity_history_debounces_busy_and_idle_transitions() {
-        let mut h = ActivityHistory::default();
-        assert_eq!(h.update(true), ActivityState::Idle);
-        assert_eq!(h.update(true), ActivityState::Busy);
-        // Single idle blip should not drop Busy state
-        assert_eq!(h.update(false), ActivityState::Busy);
-        assert_eq!(h.update(true), ActivityState::Busy);
-        // Two consecutive idle samples return to Idle
-        assert_eq!(h.update(false), ActivityState::Busy);
-        assert_eq!(h.update(false), ActivityState::Idle);
-    }
-
-    #[test]
-    fn restart_preflight_and_shutdown_preserve_independent_new_processes() {
-        let temp = tempfile::tempdir().unwrap();
-        let exe = temp.path().join("独立测试程序.exe");
-        let ping =
-            PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\ping.exe");
-        std::fs::copy(ping, &exe).unwrap();
-        let mut agent = native_cli("fixture", exe.to_str().unwrap(), "独立测试程序.exe");
-        agent.kind = AgentKind::Custom;
-        agent.launch_mode = LaunchMode::Executable;
-        agent.args = "-n 25 127.0.0.1".into();
-        let launch = || {
-            Command::new(&exe)
-                .args(["-n", "25", "127.0.0.1"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdout(std::process::Stdio::null())
-                .spawn()
-                .unwrap()
-        };
-        let mut original = launch();
-        let missing = temp.path().join("moved").to_str().unwrap().to_owned();
-        assert!(restart_agent(&agent, Some(missing.clone())).is_err());
-        agent.args.push('"');
-        assert!(restart_agent(&agent, None).is_err());
-        assert!(original.try_wait().unwrap().is_none());
-        let targets = capture_targets(&agent).unwrap();
-        assert!(targets.iter().any(|p| p.pid == original.id()));
-        let mut independent = launch();
-        stop_targets(&targets, false).unwrap();
-        assert!(original.try_wait().unwrap().is_some());
-        assert!(independent.try_wait().unwrap().is_none());
-        agent.args.pop();
-        agent.working_dir = Some(missing);
-        restart_agent(&agent, None).unwrap();
-        assert!(independent.try_wait().unwrap().is_some());
-        let restarted = capture_targets(&agent).unwrap();
-        assert_eq!(restarted.len(), 1);
-        assert_ne!(restarted[0].pid, independent.id());
-        stop_targets(&restarted, true).unwrap();
-    }
-
-    #[test]
-    fn legacy_retargeted_codex_card_only_owns_its_new_executable() {
-        let mut entry = native_cli("codex-desktop", r"D:\Other\Editor.exe", "ChatGPT.exe");
-        entry.kind = AgentKind::Desktop;
-        entry.launch_mode = LaunchMode::Executable;
-        crate::registry::repair_identity(&mut entry);
-        assert!(entry.signature_id.is_none() && entry.process_names.is_empty());
-        assert!(!matches_agent_process(
-            &entry,
-            "ChatGPT.exe",
-            r"C:\WindowsApps\OpenAI.Codex_123\app\ChatGPT.exe"
-        ));
-        assert!(matches_agent_process(
-            &entry,
-            "Editor.exe",
-            &entry.executable_path
-        ));
-    }
-
-    #[test]
-    fn missing_codex_version_resolves_within_the_same_installation() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("bin");
-        let old = root.join(r"0000000000000000\codex.exe");
-        let current = root.join(r"1111111111111111\codex.exe");
-        let unrelated = dir.path().join("codex.exe");
-        std::fs::create_dir_all(current.parent().unwrap()).unwrap();
-        for path in [&current, &unrelated] {
-            std::fs::write(path, []).unwrap();
-        }
-        let search = || [dir.path().to_owned(), current.parent().unwrap().to_owned()].into_iter();
-        assert_eq!(
-            replacement_codex_path(&old, &root, search()),
-            Some(current.clone())
-        );
-        assert_eq!(
-            replacement_codex_path(&old, &root, std::iter::empty()),
-            Some(current.clone())
-        );
-        assert_eq!(replacement_codex_path(&current, &root, search()), None);
-        assert_eq!(
-            replacement_codex_path(&dir.path().join(r"custom\codex.exe"), &root, search()),
-            None
-        );
     }
 }
 
@@ -1002,7 +512,9 @@ fn working_directory(
         }
         return Ok(Some(dir.to_owned()));
     }
+    // Some("") is a deliberate clear in the CLI picker. None means use saved settings.
     Ok(saved
+        .filter(|_| explicit.is_none())
         .map(str::trim)
         .filter(|dir| Path::new(dir).is_dir())
         .map(str::to_owned)
@@ -1060,6 +572,14 @@ pub(crate) fn parse_windows_args(input: &str) -> Result<Vec<String>, String> {
         return Err("启动参数中存在未闭合的双引号，请检查配置".into());
     }
     Ok(args)
+}
+
+pub(crate) fn is_script(path: &str) -> bool {
+    Path::new(path).extension().is_some_and(|ext| {
+        ["cmd", "bat", "ps1"]
+            .iter()
+            .any(|e| ext.eq_ignore_ascii_case(e))
+    })
 }
 
 pub(crate) fn resolve_program(
@@ -1148,11 +668,13 @@ impl LaunchPlan {
         let mut cmd = match agent.launch_mode {
             LaunchMode::Executable | LaunchMode::CliTerminal => {
                 let cli = agent.launch_mode == LaunchMode::CliTerminal;
+                if !cli && is_script(path) {
+                    return Err("请编辑此条目，将脚本改为「终端中启动 (CLI)」".into());
+                }
                 let args = parse_windows_args(&agent.args)?;
-                let program = match installed_codex_cli(agent) {
-                    Some(p) => p,
-                    None => resolve_program(path, dir.as_deref(), cli)?,
-                };
+                // A changed executable path is only a discovery hint. The user must
+                // confirm it in the software page before launch uses the new target.
+                let program = resolve_program(path, dir.as_deref(), cli)?;
                 check_executable(&program)?;
                 if cli {
                     return crate::cli::terminal_command(
@@ -1422,32 +944,61 @@ pub fn restart_agent(agent: &AgentEntry, override_dir: Option<String>) -> Result
     plan.launch(true)
 }
 
-pub fn open_in_explorer(path: &str) -> Result<(), String> {
-    if path.starts_with("shell:") {
-        return Err("Microsoft Store 应用没有可直接打开的本地文件夹路径".to_string());
+pub(crate) fn agent_location(agent: &AgentEntry) -> Result<PathBuf, String> {
+    let path = agent.executable_path.trim();
+    if agent.launch_mode == LaunchMode::Appx || path.starts_with("shell:") {
+        return Err("商店应用没有可直接打开的程序位置".into());
     }
-    let p = Path::new(path);
-    if p.is_file() {
-        Command::new("explorer.exe")
-            .arg(format!("/select,{}", path))
-            .spawn()
-            .map_err(|e| format!("打开文件夹失败: {}", e))?;
-    } else if p.is_dir() {
-        Command::new("explorer.exe")
-            .arg(path)
-            .spawn()
-            .map_err(|e| format!("打开文件夹失败: {}", e))?;
-    } else if let Some(parent) = p.parent() {
-        if parent.exists() {
-            Command::new("explorer.exe")
-                .arg(parent)
-                .spawn()
-                .map_err(|e| format!("打开文件夹失败: {}", e))?;
-        } else {
-            return Err("目标路径不存在".to_string());
-        }
-    } else {
-        return Err("无效路径".to_string());
+    if agent.launch_mode == LaunchMode::Command {
+        return Err("自定义命令没有固定的程序位置".into());
     }
-    Ok(())
+    if Path::new(path).is_absolute() {
+        return Ok(path.into());
+    }
+    resolve_program(
+        path,
+        agent.working_dir.as_deref().map(Path::new),
+        agent.launch_mode == LaunchMode::CliTerminal,
+    )
 }
+
+fn explorer_target(path: &Path) -> Result<&Path, String> {
+    if !path.is_absolute() {
+        return Err("此入口没有可直接打开的本地位置".into());
+    }
+    if path.is_file() || path.is_dir() {
+        return Ok(path);
+    }
+    path.parent()
+        .filter(|p| p.is_dir())
+        .ok_or_else(|| "程序和所在目录均不存在，请先修复路径".into())
+}
+
+pub(crate) fn open_in_explorer(path: &Path) -> Result<(), String> {
+    use windows::core::HSTRING;
+    use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+
+    let target = explorer_target(path)?;
+    if target.is_dir() {
+        return Command::new("explorer.exe")
+            .arg(target)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("打开目录失败：{e}"));
+    }
+    // Pass the full item ID so spaces, commas and non-ASCII names need no argument parsing.
+    let _apartment = crate::store_app::Apartment::enter()?;
+    let name = HSTRING::from(target.as_os_str());
+    unsafe {
+        let item = ILCreateFromPathW(&name);
+        if item.is_null() {
+            return Err("无法定位程序文件，请检查路径".into());
+        }
+        let result = SHOpenFolderAndSelectItems(item, None, 0);
+        ILFree(Some(item));
+        result.map_err(|e| format!("打开所在位置失败：{e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests;

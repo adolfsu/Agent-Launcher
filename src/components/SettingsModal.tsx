@@ -559,11 +559,11 @@ export function SettingsModal({
                 <div>
                   <label className="mb-1 block text-[11px] text-slate-400">系统代理地址</label>
                   <input
-                    value={proxyDraft.proxy_server}
+                    value={proxyDraft.proxy_server_manual || proxyDraft.proxy_server !== '127.0.0.1:7897' ? proxyDraft.proxy_server : ''}
                     onChange={(e) =>
-                      setProxyDraft((p) => ({ ...p, proxy_server: e.target.value }))
+                      setProxyDraft((p) => ({ ...p, proxy_server: e.target.value, proxy_server_manual: Boolean(e.target.value.trim()) }))
                     }
-                    placeholder="127.0.0.1:7897"
+                    placeholder="自动探测（默认 127.0.0.1:7897）"
                     className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-cyan-500"
                   />
                 </div>

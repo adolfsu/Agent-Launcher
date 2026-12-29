@@ -131,6 +131,7 @@ export function planStopIdleAgents(
   whitelistIds: readonly string[],
 ): StopIdlePlan {
   const whitelistSet = new Set(whitelistIds);
+  const protectedPids = new Set(whitelistIds.flatMap((id) => statuses[id]?.pids ?? []));
   const targets: AgentEntry[] = [];
   const skippedBusy: AgentEntry[] = [];
   const skippedWhitelisted: AgentEntry[] = [];
@@ -138,9 +139,9 @@ export function planStopIdleAgents(
   for (const agent of agents) {
     const status = statuses[agent.id];
     if (!status?.running) continue;
-    if (whitelistSet.has(agent.id)) {
+    if (whitelistSet.has(agent.id) || status.pids.some((pid) => protectedPids.has(pid))) {
       skippedWhitelisted.push(agent);
-    } else if (status.activity === 'busy') {
+    } else if (status.activity !== 'idle' || !status.idle_token || !status.pids.length) {
       skippedBusy.push(agent);
     } else {
       targets.push(agent);

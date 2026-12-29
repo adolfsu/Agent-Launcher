@@ -20,6 +20,16 @@ export interface AgentEntry {
   is_auto_detected: boolean;
 }
 
+export interface SystemMemory {
+  usedBytes: number;
+  totalBytes: number;
+}
+
+export interface AgentOverview {
+  rows: AgentStatus[];
+  memory: SystemMemory | null;
+}
+
 export interface AgentStatus {
   id: string;
   running: boolean;
@@ -30,6 +40,7 @@ export interface AgentStatus {
   activity: ActivityState;
   cpu_percent: number;
   io_kbps: number;
+  idle_token?: string | null;
 }
 
 export interface AgentFolder {
@@ -49,6 +60,7 @@ export type FolderAction =
 export interface ProxyConfig {
   vpn_agent_id: string | null;
   proxy_server: string;
+  proxy_server_manual?: boolean;
   mihomo_api_url: string | null;
   has_mihomo_secret: boolean;
   mihomo_secret?: string | null;

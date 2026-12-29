@@ -166,7 +166,9 @@ pub fn read_system_proxy() -> Result<(bool, String), String> {
     let server = match read_reg_raw(INTERNET_SETTINGS_KEY, "ProxyServer")? {
         Some((REG_SZ, bytes)) if bytes.len() % 2 == 0 => {
             let mut u16s: Vec<u16> = bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
             while u16s.last() == Some(&0) {
@@ -402,7 +404,7 @@ pub fn resolve_vpn_agent<'a>(
 
 fn effective_proxy_server(proxy_cfg: &ProxyConfig, detected: &DetectedClashVerge) -> String {
     let configured = proxy_cfg.proxy_server.trim();
-    if !configured.is_empty() && configured != "127.0.0.1:7897" {
+    if !configured.is_empty() && (proxy_cfg.proxy_server_manual || configured != "127.0.0.1:7897") {
         return configured.to_string();
     }
     if let Some(port) = detected.mixed_port {
@@ -558,7 +560,7 @@ pub async fn get_proxy_status(
 ) -> Result<ProxyStatus, String> {
     let (enabled, reg_server) = read_system_proxy()?;
     let detected = detect_clash_verge();
-    let server = if !reg_server.trim().is_empty() {
+    let server = if enabled && !reg_server.trim().is_empty() {
         reg_server
     } else {
         effective_proxy_server(proxy_cfg, &detected)
@@ -814,6 +816,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn manual_default_port_survives_reload_and_legacy_settings_still_detect() {
+        let detected = DetectedClashVerge {
+            mixed_port: Some(9000),
+            ..Default::default()
+        };
+        let mut cfg: ProxyConfig =
+            serde_json::from_str(r#"{"proxy_server":"127.0.0.1:7897"}"#).unwrap();
+        assert_eq!(effective_proxy_server(&cfg, &detected), "127.0.0.1:9000");
+        cfg.proxy_server_manual = true;
+        let cfg = crate::edited_proxy_config(cfg, &ProxyConfig::default()).unwrap();
+        let saved = serde_json::to_string(&cfg).unwrap();
+        let cfg = serde_json::from_str(&saved).unwrap();
+        assert_eq!(effective_proxy_server(&cfg, &detected), "127.0.0.1:7897");
+        let mut cleared = cfg.clone();
+        cleared.proxy_server = " ".into();
+        let cleared = crate::edited_proxy_config(cleared, &cfg).unwrap();
+        assert!(!cleared.proxy_server_manual);
+        assert_eq!(
+            effective_proxy_server(&cleared, &detected),
+            "127.0.0.1:9000"
+        );
+    }
+
+    #[test]
     fn owned_proxy_restores_only_while_its_address_is_active() {
         let lease = ProxyLease {
             agent_id: "test".into(),
@@ -849,7 +875,12 @@ mod tests {
             ] {
                 let (mut conn, _) = listener.accept().unwrap();
                 let mut request = [0; 1024];
-                conn.read(&mut request).unwrap();
+                let mut received = 0;
+                while !request[..received].ends_with(b"\r\n\r\n") {
+                    let count = conn.read(&mut request[received..]).unwrap();
+                    assert!(count > 0, "incomplete test request");
+                    received += count;
+                }
                 write!(conn, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n", body.len()).unwrap();
                 conn.write_all(&body).unwrap();
                 let _ = conn.write_all(b"\r\n0\r\n\r\n");

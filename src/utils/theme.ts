@@ -82,7 +82,7 @@ export function readStoredAmbientSpeed(): number {
   ) {
     return 0;
   }
-  return DEFAULT_AMBIENT_SPEED;
+  return 0;
 }
 
 export function saveStoredAmbientSpeed(speed: number): void {

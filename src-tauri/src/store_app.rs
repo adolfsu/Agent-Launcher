@@ -1,19 +1,39 @@
 use windows::{
     core::{HSTRING, PCWSTR},
     Win32::{
-        Foundation::RPC_E_CHANGED_MODE,
+        Foundation::{RPC_E_CHANGED_MODE, SIZE},
         System::Com::{
             CoAllowSetForegroundWindow, CoCreateInstance, CoInitializeEx, CoUninitialize,
             CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
         },
         UI::Shell::{
             ApplicationActivationManager, IApplicationActivationManager, IShellItem,
-            SHCreateItemFromParsingName, AO_NONE,
+            IShellItemImageFactory, SHCreateItemFromParsingName, AO_NONE, SIIGBF_ICONONLY,
         },
     },
 };
 
-struct Apartment(bool);
+pub(crate) struct Apartment(bool);
+
+impl Apartment {
+    pub(crate) fn enter() -> Result<Self, String> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        if hr != RPC_E_CHANGED_MODE {
+            hr.ok().map_err(|e| e.to_string())?;
+        }
+        Ok(Apartment(hr.is_ok()))
+    }
+}
+
+// Ask Explorer for the installed app's icon without launching PowerShell for each tile.
+pub(crate) fn icon(path: &str) -> Option<String> {
+    crate::icons::appx_identity(path)?;
+    let _apartment = Apartment::enter().ok()?;
+    let factory: IShellItemImageFactory =
+        unsafe { SHCreateItemFromParsingName(&HSTRING::from(path), None) }.ok()?;
+    let image = unsafe { factory.GetImage(SIZE { cx: 64, cy: 64 }, SIIGBF_ICONONLY) }.ok()?;
+    crate::icons::shell_bitmap_png(image)
+}
 
 impl Drop for Apartment {
     fn drop(&mut self) {
@@ -34,11 +54,7 @@ impl StoreApp {
     pub fn prepare(path: &str) -> Result<Self, String> {
         let (family, app) = crate::icons::appx_identity(path).ok_or("商店应用启动标识无效")?;
         unsafe {
-            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            if hr != RPC_E_CHANGED_MODE {
-                hr.ok().map_err(|e| e.to_string())?;
-            }
-            let apartment = Apartment(hr.is_ok());
+            let apartment = Apartment::enter()?;
             let _: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None)
                 .map_err(|e| format!("系统未能解析已安装应用 {family}!{app}：{e}"))?;
             let manager: IApplicationActivationManager =

@@ -1,6 +1,6 @@
 import { createHash, sign, verify, createPublicKey } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, unlinkSync, rmdirSync, openSync, closeSync, renameSync, existsSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { spawnSync } from 'node:child_process';
@@ -17,6 +17,13 @@ if (bytes.length < 64 || bytes.length > 256 * 1024 * 1024) throw Error('EXE 大�
 const pe = bytes.readUInt32LE(0x3c);
 if (pe + 6 > bytes.length || bytes.toString('ascii', 0, 2) !== 'MZ' || bytes.readUInt32LE(pe) !== 0x4550 ||
     bytes.readUInt16LE(pe + 4) !== 0x8664) throw Error('不是 Windows x64 EXE。');
+for (const dir of [homedir(), resolve(root)]) {
+  for (const path of [dir, dir.replaceAll('\\', '/')]) {
+    if (bytes.includes(path) || bytes.includes(Buffer.from(path, 'utf16le'))) {
+      throw Error('EXE 含本机用户目录或项目路径，请用 npm run release:build 重新构建。');
+    }
+  }
+}
 const staging = mkdtempSync(join(tmpdir(), 'agent-launcher-release-'));
 const snapshot = join(staging, 'agent-launcher.exe');
 try {

@@ -333,6 +333,57 @@ mod tests {
     }
 
     #[test]
+    fn opencode_desktop_is_distinct_from_cli_and_skips_bundled_helpers() {
+        let desktop = r"D:\Apps\Open Code\OpenCode-Desktop.exe";
+        let items = || {
+            vec![
+                item("lnk", "OpenCode", desktop),
+                item("dir", "opencode-desktop", desktop),
+                item("dir", "opencode-cli", r"D:\Apps\Open Code\opencode-cli.exe"),
+                item("dir", "OpenCode", r"D:\Downloads\OpenCode-Setup.exe"),
+                item("cli", "opencode", r"C:\bin\opencode.exe"),
+            ]
+        };
+        let mut found = match_candidates(items(), &[]);
+        assert_eq!(found.len(), 2);
+        let index = found
+            .iter()
+            .position(|c| c.signature_id.as_deref() == Some("opencode-desktop"))
+            .unwrap();
+        let ui = found.remove(index);
+        assert_eq!(ui.kind, crate::models::AgentKind::Desktop);
+        assert_eq!(ui.launch_mode, LaunchMode::Executable);
+        assert_eq!(ui.executable_path, desktop);
+        assert_eq!(ui.process_names, ["opencode-desktop.exe"]);
+        assert_eq!(found[0].signature_id.as_deref(), Some("opencode-cli"));
+        assert_eq!(found[0].launch_mode, LaunchMode::CliTerminal);
+        let rescanned = match_candidates(items(), &[ui.into()]);
+        assert_eq!(rescanned.iter().filter(|c| c.already_added).count(), 1);
+        assert_eq!(
+            rescanned
+                .iter()
+                .find(|c| c.already_added)
+                .unwrap()
+                .executable_path,
+            desktop
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an installed OpenCode desktop shortcut"]
+    fn local_opencode_desktop() {
+        let report = scan_agents(&[], &[]).unwrap();
+        let ui = report
+            .candidates
+            .into_iter()
+            .find(|c| c.signature_id.as_deref() == Some("opencode-desktop"))
+            .unwrap();
+        assert_eq!(ui.launch_mode, LaunchMode::Executable);
+        assert!(std::path::Path::new(&ui.executable_path).is_file());
+        println!("{} | {} | {}", ui.name, ui.source, ui.executable_path);
+    }
+
+    #[test]
     fn claude_registration_wins_over_shortcuts_and_scanned_exes() {
         let image =
             r"C:\Program Files\WindowsApps\Claude_18.35363.2.0_x64__pzs8sxrjxfjjc\app\Claude.exe";
@@ -362,7 +413,7 @@ mod tests {
     #[test]
     fn desktop_exe_still_works_without_a_registration() {
         for image in [
-            r"C:\Users\user\AppData\Local\AnthropicClaude\app-1.2.3\claude.exe",
+            r"C:\Users\TestUser\AppData\Local\AnthropicClaude\app-1.2.3\claude.exe",
             r"D:\WindowsApps\Claude_21.0.0.0_arm64__pzs8sxrjxfjjc\app\Claude.exe",
         ] {
             let entries = match_candidates(vec![item("dir", "Claude", image)], &[]);
@@ -398,7 +449,7 @@ mod tests {
 
     #[test]
     #[ignore = "read-only smoke check on a machine with WorkBuddy, DeepSeek Harness, Doubao and TRAE CN installed"]
-    fn local_windows_app_and_skill_discovery() {
+    fn local_windows_app_discovery() {
         let config: crate::models::LauncherConfig =
             serde_json::from_reader(std::fs::File::open(crate::storage::config_path()).unwrap())
                 .unwrap();
@@ -411,24 +462,6 @@ mod tests {
                 .unwrap();
             assert!(std::path::Path::new(&app.executable_path).is_file());
             println!("{} | {} | {}", app.name, app.source, app.executable_path);
-        }
-        let library = crate::skills::translations::scan_library().unwrap();
-        assert!(library.translation_error.is_none());
-        let mut counts = std::collections::BTreeMap::new();
-        for entry in &library.skills {
-            for source in &entry.skill.sources {
-                assert!(std::path::Path::new(&source.path)
-                    .join("SKILL.md")
-                    .is_file());
-                *counts.entry(source.agent_name.as_str()).or_insert(0) += 1;
-            }
-        }
-        println!(
-            "{} distinct skills, sources {counts:?}",
-            library.skills.len()
-        );
-        for name in ["Codex", "WorkBuddy", "DeepSeek Harness"] {
-            assert!(counts[name] > 0);
         }
     }
 

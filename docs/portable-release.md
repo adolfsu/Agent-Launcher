@@ -1,32 +1,57 @@
-# 发布单文件更新
+# Windows 便携版发布指南
 
-从 0.2.0 起只分发 Windows x64 的 `agent-launcher.exe`。双击即可使用。发布站还需要一份很小的 `latest.json`，供启动器查版本和验证文件；用户不需要下载或保留它。旧版 0.1.1 没有更新功能，首次需手动换成新 EXE。
+仓库保存源码、锁文件和更新公钥。每个正式版的 Release 附件只有两个文件。普通用户只需下载第一个。
 
-## 制作同一份签名的两个发布目录
+| Release 附件 | 用途 |
+| --- | --- |
+| `agent-launcher.exe` | Windows x64 单文件程序 |
+| `latest.json` | 启动器验证版本、文件大小、SHA-256 和更新说明所需的签名清单 |
 
-在原签名 Windows 账户中，从项目根目录运行。版本号以 `src-tauri/Cargo.toml` 为准；升版命令同时刷新 npm 和 Cargo 的锁文件：
+## 构建
+
+从项目根目录打开 PowerShell。首次准备环境见 [README](../README.md)。版本以 `src-tauri/Cargo.toml` 为准，Tauri 沿用 Cargo 版本。开始新版本时运行一次以下命令，同步 npm 和 Cargo 清单与锁文件，再补充[更新记录](../CHANGELOG.md)。已有目标版本时跳过升版。
 
 ```powershell
-npm run version:bump -- 0.2.1
-npm run tauri build -- --no-bundle
-npm run release:prepare -- --notes "本次更新说明"
-cargo test --locked --manifest-path src-tauri/Cargo.toml --lib prepared_release_matches -- --ignored
+npm run version:bump -- 0.8.1
 ```
 
-`release-manifests/cnb/` 和 `release-manifests/github/` 各含同一份 EXE 和签名清单。原始签名覆盖产品、平台、版本、文件名、字节数、SHA-256 和更新说明。脚本校验 Windows EXE 的产品名、架构和版本。客户端根据源和签名版本构造固定的下载地址，不接受清单提供的任意链接。
+使用默认 Cargo 输出路径时，以下命令在 `src-tauri/target/release/` 生成 EXE。构建脚本锁定 Rust 依赖并替换编译诊断中可能带出的用户目录和项目路径。发布前请先退出从该输出路径启动的实例。
 
-## 发布顺序
+```powershell
+npm ci
+npm run lint
+npm test
+cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
+cargo test --locked --manifest-path src-tauri/Cargo.toml
+cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+npm run release:build
+```
 
-1. 在 CNB 和 GitHub 的 `adolfsu/Agent-Launcher` 准备同名稳定版本标签（例如 `v0.2.1`）。
-2. 在每个站上传该站目录中的 `agent-launcher.exe`，确认按标签的下载链接可用；再上传 `latest.json`，将该版本设为最新正式版。支持草稿的站点可先上传两份文件，再公开草稿。不要用不同构建覆盖相同版本。
-3. 从两个站的 `releases/latest/download/latest.json` 检查返回的是清单，而非 HTML 或登录页（CNB 的路径在 `releases` 前多一段 `/-/`）。从上一个支持更新的 EXE 打开「设置 → 版本与更新」验证一次。
+常规测试含便携更新接管和回退测试。带有忽略标记的用例需要特定环境。不要一次性运行全部忽略用例。软件卸载集成测试会创建临时用户登记、快捷方式及回收站项目，仅适用于隔离测试环境，测试进程的 APPDATA 须指向专用的 `target\qa-removal` 目录。
 
-生成目录本身不会向两个站上传任何内容。不要把清单改写为普通 Tauri 安装包清单；这是便携 EXE 的独立更新格式。
+## 生成并验证签名清单
 
-## 密钥与故障处理
+在原签名账户下执行。更新清单使用 Ed25519 签名，与 Windows Authenticode 代码签名相互独立。维护者可用 `npm run release:key` 核对已有配置。私钥由 Windows 当前账户保护，存放于 `%LOCALAPPDATA%\AgentLauncher-Signing\release-key.dpapi`。请备份原账户的可恢复环境，勿上传私钥或用新密钥覆盖已有更新通道。仓库仅保留 `src-tauri/update-public-key.hex`。
 
-- `npm run release:key` 初始化或校验签名配置，不覆盖现有密钥。仓库只保存 `src-tauri/update-public-key.hex`；签名私钥位于 `%LOCALAPPDATA%\AgentLauncher-Signing\release-key.dpapi`，由 Windows 当前账户保护。请保留原签名账户及其可恢复的系统备份。只复制这个加密文件到另一台电脑不能恢复密钥；不要用生成一把新钥匙代替恢复旧钥匙。
-- CNB 超时或取不到文件会切换到 GitHub；文件下载失败也可按同一个签名版本和哈希换源。签名或哈希不符时停止，不会用另一份内容替换本机 EXE。
-- 点击「更新并重启」后，启动器在原目录替换 EXE。新版托盘初始化、主界面读取配置后，监护进程才会删除旧版。新版在确认前退出时，监护进程会恢复原路径并重新启动旧版。若系统关机中断恢复，可在启动器目录双击 `AgentLauncher-previous-<编号>.exe`。
-- 损坏配置的备份 `config.json.corrupt.<时间>.dpapi.bak` 由原 Windows 账户加密。需要取回原始字节时，在该账户下使用 .NET `ProtectedData.Unprotect`，作用域选择 `CurrentUser`，附加熵传入 `null`。
-- 开机时只检查，不弹窗、不下载。要取消自动检查，请在设置中取消勾选并保存。手动检查会再次显示此前跳过的版本。
+```powershell
+npm run release:prepare -- --notes "本次发布的用户可见变化"
+cargo test --locked --manifest-path src-tauri/Cargo.toml --lib prepared_release_matches -- --ignored
+Get-FileHash -Algorithm SHA256 .\release-manifests\github\agent-launcher.exe
+```
+
+如使用独立的 Cargo 输出目录，在打包命令的 `--notes` 前加 `--exe "实际路径\agent-launcher.exe"`。脚本核对架构、产品和版本，生成两份相同的发布附件。确认签名测试实际运行了 1 项并通过。发布目录已加入 Git 忽略清单，生成附件不会上传。
+
+## 发布到 GitHub 和 CNB
+
+1. 先核对待发布提交和版本，将源码分支合并到主分支。以该主分支提交创建与程序版本一致的标签，例如 `v0.8.1`。不要让标签指向旧的主分支提交。
+2. 在 [GitHub Releases](https://github.com/adolfsu/Agent-Launcher/releases) 准备草稿，使用更新记录填写说明。只上传 `release-manifests/github/` 内的 EXE 和清单，文件名保持不变。GitHub 会根据标签生成源码包。
+3. 在 [CNB Releases](https://cnb.cool/adolfsu/Agent-Launcher/-/releases) 使用同一版本标签和 `release-manifests/cnb/` 下的两份附件。确认 EXE 可以按标签下载后，再将包含清单的版本设为最新正式版。已发布版本请勿替换为不同构建。
+4. 分别检查 [GitHub 清单](https://github.com/adolfsu/Agent-Launcher/releases/latest/download/latest.json) 和 [CNB 清单](https://cnb.cool/adolfsu/Agent-Launcher/-/releases/latest/download/latest.json) 的版本及下载文件哈希。最后在上一正式版的「设置 → 版本与更新」中验证升级。
+
+**只在 GitHub 发布时**，用户可以手动下载。客户端优先读取 CNB，遇到网络错误或缺少清单时回退到 GitHub。若 CNB 仍返回有效的旧清单，客户端可能看不到 GitHub 的新版本。签名或文件校验不通过会停止更新。
+
+## 升级失败时
+
+- 新版接管失败或初始化超时，监护进程会尝试恢复并重启旧版。若关机中断恢复，可检查程序目录中的 `AgentLauncher-previous-*.exe`。
+- 旧版 0.1.1 及更早版本需要手动更换 EXE。移动程序后，请重新保存开机启动设置。
+- 损坏配置的 `config.json.corrupt.*.dpapi.bak` 使用原 Windows 账户加密。恢复时用该账户的 .NET ProtectedData.Unprotect，作用域 CurrentUser，附加熵为 null。

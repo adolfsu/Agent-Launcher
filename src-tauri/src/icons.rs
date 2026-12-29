@@ -109,7 +109,7 @@ impl Drop for MemoryDc {
     }
 }
 
-fn extract_exe_icon(path: &Path) -> Option<String> {
+pub(crate) fn extract_exe_icon(path: &Path) -> Option<String> {
     // PrivateExtractIconsW can also read standalone ICO and BMP files, even if renamed.
     let mut magic = [0; 2];
     fs::File::open(path).ok()?.read_exact(&mut magic).ok()?;
@@ -172,6 +172,10 @@ fn dib_pixels(dc: &MemoryDc, bitmap: &Bitmap, width: u32, height: u32) -> Option
     (lines == height as i32).then_some(pixels)
 }
 
+pub(crate) fn shell_bitmap_png(image: windows::Win32::Graphics::Gdi::HBITMAP) -> Option<String> {
+    bitmap_png(Bitmap(image.0), None)
+}
+
 fn icon_png(icon: &Icon) -> Option<String> {
     let mut info = ICONINFO::default();
     let ok = unsafe { GetIconInfo(icon.0, &mut info) };
@@ -180,12 +184,17 @@ fn icon_png(icon: &Icon) -> Option<String> {
     if ok == 0 || color.0.is_null() {
         return None;
     }
+    bitmap_png(color, Some(mask))
+}
+
+fn bitmap_png(color: Bitmap, mask: Option<Bitmap>) -> Option<String> {
     let (w, h) = bitmap_size(&color)?;
     let dc = MemoryDc(unsafe { CreateCompatibleDC(ptr::null_mut()) });
     if dc.0.is_null() {
         return None;
     }
     bgra_png(w, h, dib_pixels(&dc, &color, w, h)?, || {
+        let mask = mask?;
         if mask.0.is_null() || bitmap_size(&mask)? != (w, h) {
             return None;
         }
@@ -202,16 +211,21 @@ fn bgra_png(
     if !(1..=512).contains(&w) || !(1..=512).contains(&h) || pixels.len() != (w * h * 4) as usize {
         return None;
     }
-    if pixels.chunks_exact(4).all(|p| p[3] == 0) {
+    if pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
         let mask = read_mask()?;
         if mask.len() != pixels.len() {
             return None;
         }
-        for (p, m) in pixels.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
+        for (p, m) in pixels
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(mask.as_chunks::<4>().0.iter())
+        {
             p[3] = if m[..3] == [0, 0, 0] { 255 } else { 0 };
         }
     }
-    for p in pixels.chunks_exact_mut(4) {
+    for p in pixels.as_chunks_mut::<4>().0 {
         p.swap(0, 2);
     }
     let mut png = Vec::new();
@@ -457,7 +471,7 @@ mod tests {
     fn logo_decode_and_square_crop_have_independent_pixel_limits() {
         fn encoded(w: u32, h: u32, opaque: usize) -> Vec<u8> {
             let mut raw = vec![0u8; w as usize * h as usize * 4];
-            for px in raw.chunks_exact_mut(4).take(opaque) {
+            for px in raw.as_chunks_mut::<4>().0.iter_mut().take(opaque) {
                 px[3] = 255;
             }
             let mut result = Vec::new();
@@ -634,7 +648,7 @@ mod tests {
         let exe = exe_path();
         let (w, h, rgba) =
             decode_rgba(&extract_exe_icon(&exe).expect("Explorer has an embedded icon"));
-        assert!(w > 0 && h > 0 && rgba.chunks_exact(4).any(|p| p[3] != 0));
+        assert!(w > 0 && h > 0 && rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 0));
         let handles = |kind| unsafe { GetGuiResources(GetCurrentProcess(), kind) };
         let baseline = (handles(GR_GDIOBJECTS), handles(GR_USEROBJECTS));
         for _ in 0..24 {

@@ -440,7 +440,7 @@ export function AgentTile({
                     </div>
                   )}
 
-                  {!agent.executable_path.startsWith('shell:') && (
+                  {agent.launch_mode !== 'command' && !agent.executable_path.startsWith('shell:') && (
                     <button
                       type="button"
                       onClick={() => {
@@ -450,7 +450,7 @@ export function AgentTile({
                       className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-slate-200 hover:bg-slate-800"
                     >
                       <FolderOpen className="h-3.5 w-3.5 text-slate-400" />
-                      打开所在文件夹
+                      打开所在位置
                     </button>
                   )}
 

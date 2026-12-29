@@ -3,7 +3,10 @@ import { CheckCircle2, FolderPlus, Loader2, RefreshCw, Trash2, X } from 'lucide-
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ScanCandidate, ScanReport } from '../types/agent';
 
+type DirectoryChange = { path: string; remove: boolean };
+
 interface ScanModalProps {
+  preferredPath?: string;
   scanDirs: string[];
   onUpdateScanDirs: (dirs: string[]) => Promise<void>;
   onScan: () => Promise<ScanReport>;
@@ -12,6 +15,7 @@ interface ScanModalProps {
 }
 
 export function ScanModal({
+  preferredPath,
   scanDirs,
   onUpdateScanDirs,
   onScan,
@@ -23,22 +27,30 @@ export function ScanModal({
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [importing, setImporting] = useState(false);
 
+  const [writeError, setWriteError] = useState<{ message: string; retry?: DirectoryChange } | null>(null);
+  const [editingDirs, setEditingDirs] = useState(false);
+  const pending = editingDirs || importing || loading;
   const [error, setError] = useState('');
   const [warnings, setWarnings] = useState<string[]>([]);
   const sequence = useRef(0);
   const runScan = useCallback(async () => {
     const request = ++sequence.current;
     setError('');
+    setWriteError(null);
     setWarnings([]);
     setLoading(true);
     try {
       const { candidates: list, warnings: issues } = await onScan();
       if (request !== sequence.current) return;
       setWarnings(issues);
-      setCandidates(list);
+      const target = preferredPath
+        ? list.find((c) => c.executable_path.toLowerCase() === preferredPath.toLowerCase())
+        : undefined;
+      if (preferredPath && !target) setError('未扫描到所选程序的原路径，可添加其安装目录后重新扫描。');
+      setCandidates(target ? [target, ...list.filter((c) => c !== target)] : list);
       const initSelected: Record<string, boolean> = {};
       list.forEach((c) => {
-        if (!c.already_added) {
+        if (!c.already_added && (!preferredPath || c === target)) {
           initSelected[c.executable_path] = true;
         }
       });
@@ -48,7 +60,7 @@ export function ScanModal({
     } finally {
       if (request === sequence.current) setLoading(false);
     }
-  }, [onScan]);
+  }, [onScan, preferredPath]);
 
   useEffect(() => {
     let active = true;
@@ -56,21 +68,25 @@ export function ScanModal({
     return () => { active = false; };
   }, [runScan]);
 
-  const addDir = async () => {
-    const dir = await open({
-      directory: true,
-      multiple: false,
-      title: '添加自定义扫描目录',
-    });
-    if (typeof dir === 'string' && !scanDirs.includes(dir)) {
-      await onUpdateScanDirs([...scanDirs, dir]);
+  const updateDirs = async (change?: DirectoryChange) => {
+    if (pending) return;
+    setEditingDirs(true);
+    try {
+      if (!change) {
+        const path = await open({ directory: true, multiple: false, title: '添加自定义扫描目录' });
+        if (typeof path !== 'string') return;
+        change = { path, remove: false };
+      }
+      setWriteError(null);
+      const { path, remove } = change;
+      if (scanDirs.includes(path) !== remove) return;
+      await onUpdateScanDirs(remove ? scanDirs.filter((d) => d !== path) : [...scanDirs, path]);
       await runScan();
+    } catch (e) {
+      setWriteError({ message: '扫描目录更新失败。' + String(e), retry: change });
+    } finally {
+      setEditingDirs(false);
     }
-  };
-
-  const removeDir = async (dir: string) => {
-    await onUpdateScanDirs(scanDirs.filter((d) => d !== dir));
-    await runScan();
   };
 
   const handleImport = async () => {
@@ -79,10 +95,14 @@ export function ScanModal({
       onClose();
       return;
     }
+    if (pending) return;
+    setWriteError(null);
     setImporting(true);
     try {
       await onImport(chosen);
       onClose();
+    } catch (e) {
+      setWriteError({ message: '导入失败，已保留选择。' + String(e) });
     } finally {
       setImporting(false);
     }
@@ -101,7 +121,7 @@ export function ScanModal({
             </p>
           </div>
           <button
-            onClick={onClose}
+            disabled={editingDirs || importing} onClick={onClose}
             className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
           >
             <X className="h-5 w-5" />
@@ -114,14 +134,14 @@ export function ScanModal({
             <span className="text-xs font-medium text-slate-300">扫描目录</span>
             <div className="flex items-center gap-2">
               <button
-                onClick={addDir}
+                disabled={pending} onClick={() => void updateDirs()}
                 className="inline-flex items-center gap-1 rounded-lg bg-slate-800 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-700"
               >
                 <FolderPlus className="h-3.5 w-3.5" />
                 添加目录
               </button>
               <button
-                disabled={loading}
+                disabled={pending}
                 onClick={runScan}
                 className="inline-flex items-center gap-1 rounded-lg bg-indigo-600/20 px-2.5 py-1 text-xs text-indigo-300 hover:bg-indigo-600/30 disabled:opacity-50"
               >
@@ -138,7 +158,7 @@ export function ScanModal({
               >
                 {dir}
                 <button
-                  onClick={() => removeDir(dir)}
+                  disabled={pending} onClick={() => void updateDirs({ path: dir, remove: true })}
                   className="text-slate-500 hover:text-rose-400"
                   title="移除目录"
                 >
@@ -148,6 +168,21 @@ export function ScanModal({
             ))}
           </div>
         </div>
+
+        {writeError && (
+          <div role="alert" className="mt-3 break-all text-xs text-rose-300">
+            {writeError.message}
+            {writeError.retry && (
+              <button
+                disabled={pending}
+                onClick={() => void updateDirs(writeError.retry)}
+                className="ml-2 text-indigo-300 underline disabled:opacity-50"
+              >
+                重试{writeError.retry.remove ? '移除' : '添加'} {writeError.retry.path}
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Candidates List */}
         <div className="mt-4 flex-1 space-y-2 overflow-y-auto pr-1">
@@ -178,6 +213,7 @@ export function ScanModal({
                   ) : (
                     <input
                       type="checkbox"
+                      disabled={pending}
                       checked={Boolean(selected[cand.executable_path])}
                       onChange={(e) =>
                         setSelected((prev) => ({
@@ -210,13 +246,13 @@ export function ScanModal({
 
         <div className="mt-4 flex justify-end gap-2 border-t border-slate-800 pt-4">
           <button
-            onClick={onClose}
+            disabled={editingDirs || importing} onClick={onClose}
             className="rounded-xl border border-slate-700 px-4 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800"
           >
             关闭
           </button>
           <button
-            disabled={loading || importing || newCount === 0}
+            disabled={pending || newCount === 0}
             onClick={handleImport}
             className="rounded-xl bg-indigo-600 px-5 py-2 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
           >

@@ -4,6 +4,37 @@ use crate::{
     windows,
 };
 use std::{sync::Arc, time::Instant};
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+#[derive(serde::Serialize)]
+pub(crate) struct Overview {
+    rows: Vec<AgentStatus>,
+    memory: Option<SystemMemory>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SystemMemory {
+    used_bytes: u64,
+    total_bytes: u64,
+}
+
+impl Overview {
+    pub(crate) fn new(rows: Vec<AgentStatus>) -> Self {
+        // Read physical RAM once per existing Agent poll, even with no managed apps.
+        let mut stats = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        let ok = unsafe { GlobalMemoryStatusEx(&mut stats) } != 0;
+        let memory = (ok && stats.ullTotalPhys > 0 && stats.ullAvailPhys <= stats.ullTotalPhys)
+            .then(|| SystemMemory {
+                used_bytes: stats.ullTotalPhys - stats.ullAvailPhys,
+                total_bytes: stats.ullTotalPhys,
+            });
+        Self { rows, memory }
+    }
+}
 
 struct Sample {
     started_at: Instant,
@@ -13,7 +44,7 @@ struct Sample {
 
 #[derive(Default)]
 pub(crate) struct StatusSampler {
-    monitor: Arc<std::sync::Mutex<StatusMonitor>>,
+    pub(crate) monitor: Arc<std::sync::Mutex<StatusMonitor>>,
     latest: tokio::sync::Mutex<Option<Sample>>,
 }
 
@@ -62,6 +93,13 @@ impl StatusSampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn physical_memory_is_available_without_agents() {
+        let overview = Overview::new(vec![]);
+        let memory = overview.memory.unwrap();
+        assert!(memory.total_bytes > 0 && memory.used_bytes <= memory.total_bytes);
+    }
 
     #[test]
     fn queued_polls_only_share_a_snapshot_taken_after_the_request() {

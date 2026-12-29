@@ -7,7 +7,10 @@ use std::{io::Read, net::TcpListener, thread};
 fn prepared_release_matches_the_embedded_key_and_both_executables() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../release-manifests");
     let primary = std::fs::read(dir.join("cnb/latest.json")).unwrap();
-    assert_eq!(primary, std::fs::read(dir.join("github/latest.json")).unwrap());
+    assert_eq!(
+        primary,
+        std::fs::read(dir.join("github/latest.json")).unwrap()
+    );
     let release = verify_manifest(&primary, KEY).unwrap();
     assert_eq!(release.version, env!("CARGO_PKG_VERSION"));
     for source in ["cnb", "github"] {

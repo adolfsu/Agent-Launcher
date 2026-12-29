@@ -1,3 +1,4 @@
+import { useWorkspace } from './hooks/useWorkspace';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
@@ -14,22 +15,26 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ActiveQueuePanel } from './components/ActiveQueuePanel';
 import { AddEditModal } from './components/AddEditModal';
 import { CliLaunchModal } from './components/CliLaunchModal';
+import { CommandPalette } from './components/CommandPalette';
 import { DockBar } from './components/DockBar';
 import { FocusStage } from './components/FocusStage';
 import { FolderModal } from './components/FolderModal';
 import { FolderTile } from './components/FolderTile';
 import { ScanModal } from './components/ScanModal';
 import { SettingsModal } from './components/SettingsModal';
-import { SkillsModal } from './components/SkillsModal';
 import { SpatialTile } from './components/SpatialTile';
 import { TitleBar } from './components/TitleBar';
 import { UpdateModal } from './components/UpdateModal';
+import { WorkspaceView } from './components/WorkspaceView';
+import type { SoftwareItem, WorkspacePage } from './types/workspace';
 import { useLauncherUpdates } from './hooks/useLauncherUpdates';
 import type {
   AgentEntry,
   AgentFolder,
   AgentKind,
+  AgentOverview,
   AgentStatus,
+  SystemMemory,
   FolderAction,
   LauncherConfig,
   ProxyConfig,
@@ -104,6 +109,8 @@ export function App() {
   const [theme, setTheme] = useState<AppTheme>(() => readStoredTheme());
   const [ambientSpeed, setAmbientSpeed] = useState<number>(() => readStoredAmbientSpeed());
   const [search, setSearch] = useState('');
+  const [page, setPage] = useState<WorkspacePage>('agents');
+  const [showCommandPalette, setShowCommandPalette] = useState(false);
   const [tab, setTab] = useState<FilterTab>('all');
   const [folderView, setFolderView] = useState<boolean>(() => {
     try {
@@ -118,12 +125,11 @@ export function App() {
   const [stoppingAll, setStoppingAll] = useState(false);
   const [toast, setToast] = useState<{ msg: string; error?: boolean } | null>(null);
 
-  const [showScan, setShowScan] = useState(false);
+  const [scanRequest, setScanRequest] = useState<{ target?: SoftwareItem } | null>(null);
   const [showSettings, setShowSettings] = useState(false);
-  const [showSkills, setShowSkills] = useState(false);
-  const [skillsTargetSignatureId, setSkillsTargetSignatureId] = useState<string | null>(null);
   const [configReady, setConfigReady] = useState(false);
   const [configWarning, setConfigWarning] = useState<string | null>(null);
+  const [shortcutWarning, setShortcutWarning] = useState<string | null>(null);
 
   const [editingAgent, setEditingAgent] = useState<AgentEntry | null | undefined>(undefined);
   const [cliTarget, setCliTarget] = useState<AgentEntry | null>(null);
@@ -143,16 +149,33 @@ export function App() {
     }, 3000);
   }, []);
 
+  const workspace = useWorkspace(showNotice);
+  const [systemMemory, setSystemMemory] = useState<SystemMemory | null>(null);
+  const previousFocus = useRef<HTMLElement | null>(null);
+  const openPalette = () => {
+    previousFocus.current = document.activeElement as HTMLElement | null;
+    setShowCommandPalette(true);
+  };
+  const monitorAgents = workspace.active && page === 'agents';
+  const statusSequence = useRef(0);
+  const [statusFailed, setStatusFailed] = useState(false);
   const refreshStatuses = useCallback(async () => {
+    const seq = ++statusSequence.current;
     try {
-      const list = await invoke<AgentStatus[]>('get_statuses');
+      const { rows, memory } = await invoke<AgentOverview>('get_statuses');
       const map: Record<string, AgentStatus> = {};
-      list.forEach((s) => {
+      rows.forEach((s) => {
         map[s.id] = s;
       });
+      if (seq !== statusSequence.current) return;
       setStatuses(map);
+      setSystemMemory(memory);
+      setStatusFailed(false);
     } catch {
-      // Ignore transient polling errors
+      if (seq === statusSequence.current) {
+        setStatusFailed(true);
+        setSystemMemory(null);
+      }
     }
   }, []);
 
@@ -163,10 +186,22 @@ export function App() {
       return cfg;
     }, [],
   );
-  const updates = useLauncherUpdates(config, configReady, runFullConfigMutation);
+  const updates = useLauncherUpdates(config, configReady && workspace.prefs.background && workspace.active, runFullConfigMutation);
   useEffect(() => {
     if (configReady) void invoke('confirm_launcher_ready').catch((e) => showNotice(String(e), true));
   }, [configReady, showNotice]);
+
+  useEffect(() => {
+    if (!configReady || !workspace.active || showSettings) return;
+    let disposed = false;
+    const refresh = () => {
+      void invoke<string | null>('shortcut_warning')
+        .then((value) => { if (!disposed) setShortcutWarning(value); })
+        .catch(() => {});
+    };
+    refresh();
+    return () => { disposed = true; };
+  }, [configReady, workspace.active, showSettings]);
 
   const refreshProxyStatus = useCallback(async () => {
     await proxyControllerRef.current.poll(
@@ -185,11 +220,11 @@ export function App() {
       void invoke<string | null>('get_config_warning')
         .then(setConfigWarning)
         .catch(() => {});
-      await Promise.all([refreshStatuses(), refreshProxyStatus()]);
+      await refreshProxyStatus();
     } catch (e) {
       showNotice(`加载配置失败: ${String(e)}`, true);
     }
-  }, [refreshStatuses, refreshProxyStatus, runFullConfigMutation, showNotice]);
+  }, [refreshProxyStatus, runFullConfigMutation, showNotice]);
 
   useEffect(() => {
     void Promise.resolve().then(loadConfig);
@@ -240,42 +275,58 @@ export function App() {
   }, [showNotice]);
 
   useEffect(() => {
-    const timer = setInterval(() => {
-      void refreshStatuses();
-    }, 2000);
-    return () => clearInterval(timer);
-  }, [refreshStatuses]);
+    if (!monitorAgents || !configReady) return;
+    // A slow poll must be allowed to finish before the next tick supersedes it.
+    let polling = false;
+    let disposed = false;
+    const poll = () => {
+      if (polling || disposed) return;
+      polling = true;
+      void invoke<boolean>('workspace_active')
+        .then((ok) => ok && !disposed ? refreshStatuses() : undefined)
+        .catch(() => {})
+        .finally(() => { polling = false; });
+    };
+    poll();
+    const timer = setInterval(poll, 2000);
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+    };
+  }, [refreshStatuses, monitorAgents, configReady]);
 
   useEffect(() => {
+    if (!monitorAgents) return;
     const timer = setInterval(() => {
-      void refreshProxyStatus();
+      void invoke<boolean>('workspace_active')
+        .then((ok) => ok ? refreshProxyStatus() : undefined)
+        .catch(() => {});
     }, 5000);
     return () => clearInterval(timer);
-  }, [refreshProxyStatus]);
+  }, [refreshProxyStatus, monitorAgents]);
 
   const anyModalOpen =
-    showScan ||
+    scanRequest !== null ||
     showSettings ||
-    showSkills ||
     editingAgent !== undefined ||
     cliTarget !== null ||
     openFolderId !== null ||
     creatingFolder ||
+    showCommandPalette ||
     (updates.promptOpen && Boolean(updates.available));
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (anyModalOpen) return;
+      if (anyModalOpen || document.querySelector('dialog[open]') || e.isComposing || e.keyCode === 229) return;
       const target = e.target as HTMLElement | null;
       const inEditable =
         target instanceof HTMLInputElement ||
         target instanceof HTMLTextAreaElement ||
         target?.isContentEditable;
 
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      if (!inEditable && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        searchInputRef.current?.focus();
-        searchInputRef.current?.select();
+        openPalette();
       } else if (!inEditable && e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         searchInputRef.current?.focus();
@@ -329,7 +380,7 @@ export function App() {
       await runFullConfigMutation(() =>
         invoke<LauncherConfig>('start_agent', {
           id: agent.id,
-          workingDir: dir || null,
+          workingDir: dir,
         }),
       );
       showNotice(`已在终端启动 ${agent.name}`);
@@ -452,6 +503,7 @@ export function App() {
   };
 
   const handleStopAll = async () => {
+    if (statusFailed || stoppingAll || whitelistPendingRef.current.size) return;
     const plan = planStopIdleAgents(config.agents, statuses, config.stop_all_whitelist);
     const skipDetail = formatStopIdleSkipDetail(
       plan.skippedBusy.length,
@@ -467,21 +519,21 @@ export function App() {
     }
     setStoppingAll(true);
     try {
-      const results = await Promise.allSettled(
-        plan.targets.map((a) => invoke('stop_agent', { id: a.id, force: false })),
+      const requested = Object.fromEntries(plan.targets.map((a) => [a.id, statuses[a.id].idle_token]));
+      const { stopped, skipped, pending } = await invoke<{ stopped: number; skipped: string[]; pending: string[] }>(
+        'stop_idle_agents', { revision: config.revision, requested },
       );
-      const okCount = results.filter((r) => r.status === 'fulfilled').length;
-      const failCount = results.length - okCount;
-      const skipSuffix = skipDetail ? `（跳过 ${skipDetail}）` : '';
-      if (failCount === 0) {
-        showNotice(`已停止 ${okCount} 个空闲软件${skipSuffix}`);
-      } else {
-        const reasons = results.flatMap((result, index) => result.status === 'rejected'
-          ? [`${plan.targets[index].name}：${String(result.reason)}`] : []);
-        showNotice(`已停止 ${okCount} 个空闲软件${skipSuffix}。${reasons.join('；')}`, true);
-      }
-      setTimeout(() => void refreshStatuses(), 600);
+      const details = [
+        '已停止 ' + stopped + ' 个空闲软件',
+        skipDetail && '跳过 ' + skipDetail,
+        skipped.length > 0 && '状态变化或受保护，已跳过 ' + skipped.join('、'),
+        pending.length > 0 && '未退出，请单独处理 ' + pending.join('、'),
+      ];
+      showNotice(details.filter(Boolean).join('。'), pending.length > 0);
+    } catch (e) {
+      showNotice(String(e), true);
     } finally {
+      await refreshStatuses();
       setStoppingAll(false);
     }
   };
@@ -504,6 +556,13 @@ export function App() {
   };
 
   const handleSaveAgent = async (agent: AgentEntry) => {
+    if (editingAgent && editingAgent.executable_path !== agent.executable_path) {
+      const confirmed = window.confirm([
+        agent.name, '原路径  ' + editingAgent.executable_path, '新路径  ' + agent.executable_path,
+        '原参数  ' + editingAgent.args, '新参数  ' + agent.args, '确认改址？',
+      ].join('\n'));
+      if (!confirmed) throw new Error('已取消改址');
+    }
     await runFullConfigMutation(() => invoke<LauncherConfig>('upsert_agent', { agent }));
     showNotice(`已保存 ${agent.name}`);
     void refreshStatuses();
@@ -753,10 +812,6 @@ export function App() {
       onTogglePin={handleTogglePin}
       onToggleWhitelist={(a) => void handleToggleStopWhitelist(a)}
       onEdit={(a) => setEditingAgent(a)}
-      onManageSkills={(a) => {
-        setSkillsTargetSignatureId(a.signature_id ?? null);
-        setShowSkills(true);
-      }}
       onDelete={handleDelete}
       onOpenFolder={handleOpenFolder}
       onMoveToFolder={handleMoveToFolder}
@@ -765,6 +820,7 @@ export function App() {
 
   return (
     <div
+      data-paused={!workspace.active} data-static={page !== 'agents'}
       className="spatial-shell relative flex h-screen flex-col overflow-hidden select-none"
       style={{ boxShadow: 'inset 0 0 0 1px var(--shell-border)' }}
     >
@@ -781,16 +837,13 @@ export function App() {
         version={updates.version}
         availableUpdateVersion={updates.available?.version ?? null}
         configReady={configReady}
+        showAgentActions={page === 'agents'}
         theme={theme}
         proxyStatus={proxyStatus}
         proxyReadFailed={proxyReadFailed}
         proxyBusy={proxyBusy}
         onCycleTheme={handleCycleTheme}
-        onOpenScan={() => setShowScan(true)}
-        onOpenSkills={() => {
-          setSkillsTargetSignatureId(null);
-          setShowSkills(true);
-        }}
+        onOpenScan={() => setScanRequest({})}
         onOpenAdd={() => setEditingAgent(null)}
         onOpenSettings={() => setShowSettings(true)}
         onOpenUpdate={updates.openPrompt}
@@ -799,8 +852,28 @@ export function App() {
         onOpenVpnApp={handleOpenVpnApp}
       />
 
+      <nav className="relative z-10 mx-auto flex w-full max-w-[1440px] shrink-0 items-center gap-1 px-5 pt-1" aria-label="工作区">
+        {([
+          ['agents', 'Agent 工作台'],
+          ['software', '软件'],
+        ] as const).map(([id, label]) => (
+          <button
+            type="button"
+            key={id}
+            onClick={() => setPage(id)}
+            aria-pressed={page === id}
+            className={`rounded-full px-3 py-1.5 text-xs font-medium transition ${page === id ? 'spatial-pill-active' : 'spatial-pill'}`}
+          >
+            {label}
+          </button>
+        ))}
+        <button type="button" onClick={openPalette} className="spatial-pill ml-auto rounded-full px-3 py-1.5 text-xs">
+          命令面板 <kbd className="ml-1 font-mono text-[10px]">Ctrl+K</kbd>
+        </button>
+      </nav>
+
       {/* Hero Spotlight Search */}
-      <div className="relative z-10 mx-auto w-full max-w-2xl shrink-0 px-5 pt-1.5 pb-2">
+      {page === 'agents' && <div className="relative z-10 mx-auto w-full max-w-2xl shrink-0 px-5 pt-1.5 pb-2">
         <div className="spatial-hero-search relative flex items-center rounded-2xl px-3.5 py-2">
           <Search
             className="mr-2.5 h-4 w-4 shrink-0"
@@ -843,20 +916,23 @@ export function App() {
             </kbd>
           )}
         </div>
-      </div>
+      </div>}
 
       {/* Config Warning Banner */}
-      {configWarning && (
+      {(configWarning || shortcutWarning) && (
         <div className="relative z-10 mx-auto w-full max-w-[1440px] shrink-0 px-5 pb-2">
           <div
             role="alert"
             className="flex items-start gap-2.5 rounded-xl border border-amber-500/35 bg-amber-500/12 px-4 py-2.5 text-xs text-amber-500"
           >
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-            <p className="flex-1 leading-relaxed break-words">{configWarning}</p>
+            <div className="flex-1 space-y-1 leading-relaxed break-words">
+              {configWarning && <p>{configWarning}</p>}
+              {shortcutWarning && <p>{shortcutWarning} <button className="underline" onClick={() => setShowSettings(true)}>改键</button></p>}
+            </div>
             <button
               type="button"
-              onClick={() => setConfigWarning(null)}
+              hidden={!configWarning} onClick={() => setConfigWarning(null)}
               aria-label="忽略提示"
               className="rounded-lg p-1 transition hover:bg-amber-500/20"
             >
@@ -867,15 +943,18 @@ export function App() {
       )}
 
       {/* 2x2 Spatial Bento Stage (Left: Live Running Center, Right: Minimal Pinned Dock + Launchpad Library) */}
-      <main className="relative z-10 mx-auto grid min-h-0 w-full max-w-[1440px] flex-1 grid-cols-1 gap-4 px-5 py-2 md:grid-cols-12">
+      {page === 'agents' ? <main className="relative z-10 mx-auto grid min-h-0 w-full max-w-[1440px] flex-1 grid-cols-1 gap-4 px-5 py-2 md:grid-cols-12">
         {/* Left Column: Running Overview Strip + Dedicated Active Queue */}
         <section className="flex min-h-0 flex-col gap-3 md:col-span-5 lg:col-span-4">
           <FocusStage
             runningCount={runningCount}
-            stoppableCount={stopIdlePlan.targets.length}
+            confirmationKey={statusFailed ? '' : JSON.stringify([config.revision, ...stopIdlePlan.targets.map((a) => statuses[a.id].idle_token)])}
+            statusFailed={statusFailed}
+            stoppableCount={statusFailed ? 0 : stopIdlePlan.targets.length}
             skippedBusyCount={stopIdlePlan.skippedBusy.length}
             skippedWhitelistCount={stopIdlePlan.skippedWhitelisted.length}
             totalMemoryMb={totalRunningMemoryMb}
+            systemMemory={systemMemory}
             hideShortcut={config.hide_shortcut}
             hidingAll={hidingAll}
             stoppingAll={stoppingAll}
@@ -1075,7 +1154,22 @@ export function App() {
           </div>
           </div>
         </section>
-      </main>
+      </main> : (
+        <main className="relative z-10 mx-auto flex min-h-0 w-full max-w-[1440px] flex-1 flex-col px-5 py-2">
+          {workspace.ready && (
+            <WorkspaceView
+              {...workspace}
+              searchRef={searchInputRef}
+              getIcon={getIcon}
+              onStart={handleStart}
+              onScan={(target) => setScanRequest({ target })}
+              agents={config.agents}
+              onNotice={showNotice}
+              onConfigUpdated={(next) => setConfig((prev) => latestConfig(prev, next))}
+            />
+          )}
+        </main>
+      )}
 
       {/* Compact Bottom Status & Shortcut Footer */}
       <footer
@@ -1094,11 +1188,13 @@ export function App() {
             </span>
           )}
           <span className="hidden truncate md:inline">
-            常用区单击即启 · 卡片双击启/唤 · 右键隐藏/恢复
+            {page === 'software'
+              ? '单击启动 · 右键管理 · 拖到左侧分组'
+              : '常用区单击即启 · 卡片双击启/唤 · 右键隐藏/恢复'}
           </span>
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
+        {page === 'agents' && <div className="flex shrink-0 items-center gap-2">
           <span>
             纳管 <strong style={{ color: 'var(--text-secondary)' }}>{config.agents.length}</strong>
           </span>
@@ -1114,7 +1210,7 @@ export function App() {
               </span>
             </>
           )}
-        </div>
+        </div>}
       </footer>
 
       {/* Toast */}
@@ -1207,8 +1303,9 @@ export function App() {
       )}
 
       {/* Modals */}
-      {showScan && (
+      {scanRequest && (
         <ScanModal
+          preferredPath={scanRequest.target?.path}
           scanDirs={config.scan_dirs}
           onUpdateScanDirs={async (dirs) => {
             await runFullConfigMutation(() =>
@@ -1217,14 +1314,25 @@ export function App() {
           }}
           onScan={scanSystem}
           onImport={async (cands) => {
-            await runFullConfigMutation(() =>
+            const next = await runFullConfigMutation(() =>
               invoke<LauncherConfig>('import_candidates', { candidates: cands }),
             );
+            const target = scanRequest.target;
+            if (target && workspace.prefs.groupByItem[target.id]) {
+              const imported = next.agents.find((a) =>
+                a.executable_path.toLowerCase() === target.path.toLowerCase() && a.args === target.args,
+              );
+              if (imported) {
+                workspace.change((prev) => ({
+                  groupByItem: { ...prev.groupByItem, ['agent-' + imported.id]: prev.groupByItem[target.id] },
+                }));
+              }
+            }
             showNotice(`成功导入 ${cands.length} 个软件`);
             void refreshStatuses();
             void refreshProxyStatus();
           }}
-          onClose={() => setShowScan(false)}
+          onClose={() => setScanRequest(null)}
         />
       )}
 
@@ -1267,7 +1375,7 @@ export function App() {
             stopAllWhitelist: string[],
           ) => {
             await runFullConfigMutation(() => invoke<LauncherConfig>('update_settings', {
-              shortcut, hideShortcut, autostart, autoCheckUpdate, proxyConfig, stopAllWhitelist,
+              settings: { shortcut, hideShortcut, autostart, autoCheckUpdate, proxyConfig, stopAllWhitelist },
             }));
             showNotice('已保存启动器与白名单设置');
             void refreshProxyStatus();
@@ -1276,16 +1384,6 @@ export function App() {
         />
       )}
 
-      {showSkills && (
-        <SkillsModal
-          initialFilterAgentSignatureId={skillsTargetSignatureId}
-          onNotice={(msg, isErr) => showNotice(msg, isErr)}
-          onClose={() => {
-            setShowSkills(false);
-            setSkillsTargetSignatureId(null);
-          }}
-        />
-      )}
 
       {updates.promptOpen && updates.available && (
         <UpdateModal
@@ -1297,6 +1395,17 @@ export function App() {
           onInstall={() => void updates.install()}
           onSkip={() => void updates.skip()}
           onDismiss={updates.dismissPrompt}
+        />
+      )}
+
+      {showCommandPalette && (
+        <CommandPalette
+          onStart={handleStart} prefs={workspace.prefs} onNotice={showNotice}
+          agents={config.agents}
+          onClose={() => { setShowCommandPalette(false); previousFocus.current?.focus(); }}
+          onNavigate={(next) => { setPage(next); setShowCommandPalette(false); }}
+          onOpenScan={() => { setScanRequest({}); setShowCommandPalette(false); }}
+          onOpenSettings={() => { setShowSettings(true); setShowCommandPalette(false); }}
         />
       )}
     </div>

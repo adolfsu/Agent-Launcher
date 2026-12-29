@@ -61,6 +61,8 @@ pub struct AgentStatus {
     pub cpu_percent: f32,
     #[serde(default)]
     pub io_kbps: u64,
+    #[serde(default)]
+    pub idle_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +119,9 @@ pub struct ProxyConfig {
     pub vpn_agent_id: Option<String>,
     #[serde(default = "default_proxy_server")]
     pub proxy_server: String,
+    // Legacy 7897 meant auto-detect. Preserve an explicitly entered default port.
+    #[serde(default)]
+    pub proxy_server_manual: bool,
     #[serde(default)]
     pub mihomo_api_url: Option<String>,
     #[serde(default, skip_serializing)]
@@ -132,6 +137,7 @@ impl Default for ProxyConfig {
         Self {
             vpn_agent_id: None,
             proxy_server: default_proxy_server(),
+            proxy_server_manual: false,
             mihomo_api_url: None,
             mihomo_secret: None,
             mihomo_secret_dpapi: None,
@@ -216,6 +222,13 @@ impl Default for LauncherConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retired_fields_are_inert() {
+        let cfg: LauncherConfig = serde_json::from_str(r#"{"agents":[],"scan_dirs":[],"recent_dirs":[],"toggle_shortcut":null,"skills":{"scan":true},"skill_dirs":["X"],"inject_skills":true}"#).unwrap();
+        assert!(cfg.toggle_shortcut.is_none() && !cfg.scan_pending && cfg.agents.is_empty());
+        assert!(!serde_json::to_string(&cfg).unwrap().contains("skill"));
+    }
+
     #[test]
     fn existing_settings_are_read_without_update_fields() {
         let cfg: LauncherConfig = serde_json::from_str(

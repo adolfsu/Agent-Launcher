@@ -1,6 +1,5 @@
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
-  BookOpen,
   Maximize2,
   Minimize2,
   Minus,
@@ -21,13 +20,13 @@ interface TitleBarProps {
   version: string | null;
   availableUpdateVersion: string | null;
   configReady: boolean;
+  showAgentActions: boolean;
   theme: AppTheme;
   proxyStatus: ProxyStatus | null;
   proxyReadFailed: boolean;
   proxyBusy: boolean;
   onCycleTheme: () => void;
   onOpenScan: () => void;
-  onOpenSkills: () => void;
   onOpenAdd: () => void;
   onOpenSettings: () => void;
   onOpenUpdate: () => void;
@@ -40,13 +39,13 @@ export function TitleBar({
   version,
   availableUpdateVersion,
   configReady,
+  showAgentActions,
   theme,
   proxyStatus,
   proxyReadFailed,
   proxyBusy,
   onCycleTheme,
   onOpenScan,
-  onOpenSkills,
   onOpenAdd,
   onOpenSettings,
   onOpenUpdate,
@@ -175,16 +174,7 @@ export function TitleBar({
       </div>
 
       {/* Center: Compact Action Pills */}
-      <div className="hidden items-center gap-1.5 md:flex">
-        <button
-          type="button"
-          onClick={onOpenSkills}
-          title="Agent 技能装备库 (检测、整理与一键注入)"
-          className="spatial-pill inline-flex cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium transition"
-        >
-          <BookOpen className="h-3.5 w-3.5 text-amber-400" />
-          <span>技能库</span>
-        </button>
+      <div className={showAgentActions ? 'hidden items-center gap-1.5 md:flex' : 'hidden'}>
         <button
           type="button"
           onClick={onOpenScan}
@@ -237,13 +227,13 @@ export function TitleBar({
           <span className="hidden sm:inline">{themeMeta.label}</span>
         </button>
 
-        {/* Compact mobile action buttons */}
+        {/* Compact settings button when Agent actions are hidden */}
         <button
           type="button"
           onClick={onOpenSettings}
           disabled={!configReady}
           title="设置"
-          className="spatial-pill flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg md:hidden"
+          className={`spatial-pill flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg ${showAgentActions ? 'md:hidden' : ''}`}
         >
           <Settings className="h-3.5 w-3.5" />
         </button>

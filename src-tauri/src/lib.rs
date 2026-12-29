@@ -13,85 +13,9 @@ mod storage;
 mod store_app;
 mod updater;
 mod windows;
-pub mod skills;
+mod workspace;
 
-pub mod skill_commands {
-    use crate::skills::{
-        self,
-        models::{SkillInjectResult, SkillItem},
-        translations::{ImportResult, SkillLibrary},
-    };
-
-    #[tauri::command]
-    pub async fn cmd_scan_skills() -> Result<Vec<SkillItem>, String> {
-        tauri::async_runtime::spawn_blocking(skills::scanner::scan_skills)
-            .await
-            .map_err(|e| e.to_string())?
-    }
-
-    #[tauri::command]
-    pub async fn cmd_scan_skill_library() -> Result<SkillLibrary, String> {
-        tauri::async_runtime::spawn_blocking(skills::translations::scan_library)
-            .await
-            .map_err(|e| e.to_string())?
-    }
-
-    #[tauri::command]
-    pub async fn cmd_import_skill_translations(text: String) -> Result<ImportResult, String> {
-        tauri::async_runtime::spawn_blocking(move || skills::translations::import_translations(&text))
-            .await
-            .map_err(|e| e.to_string())?
-    }
-
-    #[tauri::command]
-    pub async fn cmd_inject_skill(
-        skill_id: String,
-        agent_signature_ids: Vec<String>,
-    ) -> Result<Vec<SkillInjectResult>, String> {
-        tauri::async_runtime::spawn_blocking(move || {
-            skills::injector::inject_skill(&skill_id, &agent_signature_ids)
-        })
-        .await
-        .map_err(|e| e.to_string())?
-    }
-
-    #[tauri::command]
-    pub async fn cmd_unlink_skill(
-        skill_id: String,
-        agent_signature_ids: Vec<String>,
-    ) -> Result<Vec<SkillInjectResult>, String> {
-        tauri::async_runtime::spawn_blocking(move || {
-            skills::injector::unlink_skill(&skill_id, &agent_signature_ids)
-        })
-        .await
-        .map_err(|e| e.to_string())?
-    }
-
-    #[tauri::command]
-    pub async fn cmd_inject_all_skills() -> Result<Vec<SkillInjectResult>, String> {
-        tauri::async_runtime::spawn_blocking(skills::injector::inject_all_to_detected_agents)
-            .await
-            .map_err(|e| e.to_string())?
-    }
-
-    #[tauri::command]
-    pub async fn cmd_open_skill_folder(skill_id: String, source_path: Option<String>) -> Result<(), String> {
-        tauri::async_runtime::spawn_blocking(move || skills::open_skill_folder(&skill_id, source_path.as_deref()))
-            .await
-            .map_err(|e| e.to_string())?
-    }
-
-    #[tauri::command]
-    pub async fn cmd_open_central_skills_folder() -> Result<(), String> {
-        tauri::async_runtime::spawn_blocking(skills::open_central_skills_folder)
-            .await
-            .map_err(|e| e.to_string())?
-    }
-}
-
-use models::{
-    AgentEntry, AgentFolder, AgentStatus, LauncherConfig, ProxyConfig, ProxyStatus, ScanCandidate,
-};
+use models::{AgentEntry, AgentFolder, LauncherConfig, ProxyConfig, ProxyStatus, ScanCandidate};
 use std::sync::Mutex;
 use tauri::{
     menu::{Menu, MenuItem},
@@ -167,6 +91,7 @@ impl AppState {
 fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
+        let _ = window.emit("workspace-shown", ());
         let _ = window.unminimize();
         let _ = window.set_focus();
     }
@@ -180,8 +105,10 @@ fn toggle_main_window(app: &AppHandle) {
 
         if is_visible && !is_minimized && is_focused {
             let _ = window.hide();
+            let _ = window.emit("workspace-hidden", ());
         } else {
             let _ = window.show();
+            let _ = window.emit("workspace-shown", ());
             let _ = window.unminimize();
             let _ = window.set_focus();
         }
@@ -251,9 +178,10 @@ async fn get_agent_icons(
 }
 
 #[tauri::command]
-async fn get_statuses(state: State<'_, AppState>) -> Result<Vec<AgentStatus>, String> {
+async fn get_statuses(state: State<'_, AppState>) -> Result<status::Overview, String> {
     let agents = state.config.lock().unwrap().agents.clone();
-    state.status_monitor.get(agents).await
+    let rows = state.status_monitor.get(agents).await?;
+    Ok(status::Overview::new(rows))
 }
 
 #[tauri::command]
@@ -287,6 +215,78 @@ async fn scan_system(state: State<'_, AppState>) -> Result<Vec<ScanCandidate>, S
     scan_system_report(state)
         .await
         .map(|report| report.candidates)
+}
+
+#[tauri::command]
+async fn get_software_catalog(
+    scan: bool,
+    incremental: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<workspace::SoftwareCatalog, String> {
+    let agents = state.config.lock().unwrap().agents.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        workspace::software_catalog(&agents, scan, incremental.unwrap_or(false))
+    })
+    .await
+    .map_err(|e| format!("读取软件目录失败：{e}"))?
+}
+
+#[tauri::command]
+async fn confirm_agent_path(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    path: Option<String>,
+) -> Result<LauncherConfig, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let old = state.agent(&id)?;
+    let manual = path.is_none();
+    let candidate = match path {
+        Some(p) => p,
+        None => app
+            .dialog()
+            .file()
+            .add_filter("程序", &["exe", "bat", "cmd"])
+            .blocking_pick_file()
+            .and_then(|p| p.into_path().ok())
+            .ok_or("已取消改址")?
+            .to_string_lossy()
+            .into_owned(),
+    };
+    if candidate.is_empty() || !std::path::Path::new(&candidate).is_file() {
+        return Err("候选路径不存在，未修改原记录".into());
+    }
+    if !manual
+        && !workspace::agent_path_candidates(&old)
+            .iter()
+            .any(|value| value.eq_ignore_ascii_case(&candidate))
+    {
+        return Err("候选路径未通过来源核对，请重新扫描后再确认".into());
+    }
+    process::resolve_program(
+        &candidate,
+        None,
+        old.launch_mode == models::LaunchMode::CliTerminal,
+    )?;
+    if !workspace::confirm(&app, &old.name, &old.executable_path, &candidate, &old.args) {
+        return Err("已取消改址".into());
+    }
+    let _action = state.window_actions.lock().unwrap();
+    state.try_change(|cfg| {
+        let Some(agent) = cfg.agents.iter_mut().find(|agent| agent.id == id) else {
+            return Err("未找到该 Agent".into());
+        };
+        if *agent != old {
+            return Err("原记录已变化，请刷新".into());
+        }
+        windows::restore_hidden_windows(agent)?;
+        agent.executable_path = candidate.clone();
+        if registry::target_changed(&old, agent) {
+            let inherited = agent.process_names.clone();
+            registry::clear_identity(agent, &inherited);
+        }
+        Ok(())
+    })
 }
 
 impl From<ScanCandidate> for AgentEntry {
@@ -330,6 +330,11 @@ fn import_candidates(
 
 #[tauri::command]
 fn upsert_agent(state: State<AppState>, mut agent: AgentEntry) -> Result<LauncherConfig, String> {
+    if agent.launch_mode == models::LaunchMode::Executable
+        && process::is_script(agent.executable_path.trim())
+    {
+        return Err("脚本需要选择「终端中启动 (CLI)」".into());
+    }
     let _action = state.window_actions.lock().unwrap();
     state.try_change(|cfg| {
         if agent.id.trim().is_empty() {
@@ -390,7 +395,11 @@ fn toggle_pin(state: State<AppState>, id: String) -> Result<LauncherConfig, Stri
 #[tauri::command]
 fn toggle_stop_whitelist(state: State<AppState>, id: String) -> Result<LauncherConfig, String> {
     state.change(|cfg| {
-        if cfg.stop_all_whitelist.iter().any(|existing| existing == &id) {
+        if cfg
+            .stop_all_whitelist
+            .iter()
+            .any(|existing| existing == &id)
+        {
             cfg.stop_all_whitelist.retain(|existing| existing != &id);
         } else if cfg.agents.iter().any(|a| a.id == id) {
             cfg.stop_all_whitelist.push(id);
@@ -494,12 +503,14 @@ mod autostart {
             }
         }
         fn command(&self) -> Option<String> {
-            if self.kind != REG_SZ || self.bytes.len() % 2 != 0 {
+            if self.kind != REG_SZ || !self.bytes.len().is_multiple_of(2) {
                 return None;
             }
             let mut text: Vec<_> = self
                 .bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|p| u16::from_le_bytes([p[0], p[1]]))
                 .collect();
             while text.last() == Some(&0) {
@@ -762,17 +773,31 @@ mod autostart {
     }
 }
 
-#[tauri::command]
-fn update_settings(
-    app: AppHandle,
-    state: State<AppState>,
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SettingsInput {
     shortcut: Option<String>,
     hide_shortcut: Option<String>,
     autostart: bool,
     auto_check_update: Option<bool>,
     proxy_config: Option<ProxyConfig>,
     stop_all_whitelist: Option<Vec<String>>,
+}
+
+#[tauri::command]
+fn update_settings(
+    app: AppHandle,
+    state: State<AppState>,
+    settings: SettingsInput,
 ) -> Result<LauncherConfig, String> {
+    let SettingsInput {
+        shortcut,
+        hide_shortcut,
+        autostart,
+        auto_check_update,
+        proxy_config,
+        stop_all_whitelist,
+    } = settings;
     let mut cfg = state.config.lock().unwrap();
     let normalize = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let mut next = cfg.clone();
@@ -851,16 +876,19 @@ fn set_shortcut_suspended(
 fn shortcut_warning(app: AppHandle, state: State<AppState>) -> Option<String> {
     let cfg = state.config.lock().unwrap();
     let mut keys = std::collections::HashSet::new();
-    for value in [&cfg.toggle_shortcut, &cfg.hide_shortcut]
-        .into_iter()
-        .flatten()
-    {
+    for (action, key) in [
+        ("唤起启动器", &cfg.toggle_shortcut),
+        ("隐藏受管窗口", &cfg.hide_shortcut),
+    ] {
+        let Some(value) = key else { continue };
         if !app.global_shortcut().is_registered(value.as_str())
             || !value
                 .parse::<Shortcut>()
                 .is_ok_and(|key| keys.insert(key.id()))
         {
-            return Some(format!("快捷键「{value}」未生效，请更换组合后保存"));
+            return Some(format!(
+                "{action}快捷键「{value}」未生效，可从托盘打开启动器。请改键后保存"
+            ));
         }
     }
     None
@@ -899,6 +927,31 @@ async fn start_agent(
             .map_err(|e| format!("软件已启动，但未能保存工作目录：{e}"));
     }
     Ok(state.config.lock().unwrap().clone())
+}
+
+#[tauri::command]
+async fn stop_idle_agents(
+    app: AppHandle,
+    revision: u64,
+    requested: std::collections::HashMap<String, String>,
+) -> Result<process::IdleStopResult, String> {
+    let state = app.state::<AppState>();
+    let _switch = state.proxy_switch.lock().await;
+    let inner = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = inner.state::<AppState>();
+        let mut monitor = state
+            .status_monitor
+            .monitor
+            .lock()
+            .map_err(|_| "读取运行状态失败")?;
+        monitor.stop_idle(&state.config, revision, requested, |id, cfg| {
+            proxy::ProxyLease::before_stop(id, &cfg.agents, &cfg.proxy_config)
+                .map_or(true, |lease| lease.is_some())
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1016,6 +1069,7 @@ fn edited_proxy_config(
     let normalize = |v: Option<String>| v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
     next.vpn_agent_id = normalize(next.vpn_agent_id);
     next.mihomo_api_url = normalize(next.mihomo_api_url);
+    next.proxy_server_manual &= !next.proxy_server.trim().is_empty();
     next.proxy_server =
         normalize(Some(next.proxy_server)).unwrap_or_else(models::default_proxy_server);
     proxy::validate_settings(&next)?;
@@ -1083,16 +1137,14 @@ async fn set_proxy_mode(state: State<'_, AppState>, mode: String) -> Result<Prox
 }
 
 #[tauri::command]
-fn open_agent_folder(state: State<AppState>, id: String) -> Result<(), String> {
-    let agent = {
-        let cfg = state.config.lock().unwrap();
-        cfg.agents
-            .iter()
-            .find(|a| a.id == id)
-            .cloned()
-            .ok_or_else(|| "未找到该 Agent".to_string())?
-    };
-    process::open_in_explorer(&agent.executable_path)
+async fn open_agent_folder(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let agent = state.agent(&id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let target = process::agent_location(&agent)?;
+        process::open_in_explorer(&target)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1137,26 +1189,12 @@ fn initial_state(updating: bool) -> AppState {
     for agent in &mut initial_config.agents {
         let original = agent.clone();
         registry::repair_identity(agent);
-        process::refresh_codex_path(agent);
         needs_save |= *agent != original;
     }
     if !loaded.backup_failed && (loaded.first_run || initial_config.scan_pending) {
-        initial_config.scan_pending = true;
-        match scanner::scan_agents(&initial_config.scan_dirs, &initial_config.agents) {
-            Ok(report) => {
-                for cand in report.candidates.into_iter().filter(|c| !c.already_added) {
-                    initial_config.agents.push(cand.into());
-                }
-                initial_config.scan_pending = !report.warnings.is_empty();
-                if initial_config.scan_pending {
-                    warning = Some(report.warnings.join("；"));
-                }
-                needs_save = true;
-            }
-            Err(e) => {
-                warning = Some(e);
-            }
-        }
+        initial_config.scan_pending = false;
+        needs_save = true;
+        warning.get_or_insert_with(|| "点击「扫描」可发现并导入本机 Agent".into());
     }
     if needs_save && !loaded.backup_failed && !updating {
         if let Err(e) = storage::save_config(&initial_config) {
@@ -1263,7 +1301,7 @@ pub fn run() {
             let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
 
-            let _tray = TrayIconBuilder::new()
+            let _tray = TrayIconBuilder::with_id("main")
                 .icon(app.default_window_icon().unwrap().clone())
                 .menu(&menu)
                 .tooltip(format!("Agent Launcher v{}", app.package_info().version))
@@ -1296,8 +1334,16 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if let WindowEvent::Resized(_) = event {
+                if window.is_minimized().unwrap_or(false) {
+                    let _ = window.emit("workspace-hidden", ());
+                } else if window.is_visible().unwrap_or(false) {
+                    let _ = window.emit("workspace-shown", ());
+                }
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let _ = window.hide();
+                let _ = window.emit("workspace-hidden", ());
                 api.prevent_close();
             }
         })
@@ -1316,14 +1362,19 @@ pub fn run() {
             shortcut_warning,
             scan_system,
             scan_system_report,
-            skill_commands::cmd_scan_skills,
-            skill_commands::cmd_scan_skill_library,
-            skill_commands::cmd_import_skill_translations,
-            skill_commands::cmd_inject_skill,
-            skill_commands::cmd_unlink_skill,
-            skill_commands::cmd_inject_all_skills,
-            skill_commands::cmd_open_skill_folder,
-            skill_commands::cmd_open_central_skills_folder,
+            workspace::removal::prepare_removal,
+            workspace::removal::run_removal,
+            workspace::removal::review_removal,
+            workspace::removal::system_uninstall,
+            workspace::open_software,
+            workspace::open_software_folder,
+            workspace::software_icon,
+            workspace::add_software,
+            workspace::preferences,
+            workspace::save_preferences,
+            workspace::workspace_active,
+            get_software_catalog,
+            confirm_agent_path,
             import_candidates,
             upsert_agent,
             delete_agent,
@@ -1336,6 +1387,7 @@ pub fn run() {
             get_config_file_path,
             start_agent,
             stop_agent,
+            stop_idle_agents,
             restart_agent,
             open_agent_folder,
             save_folders,

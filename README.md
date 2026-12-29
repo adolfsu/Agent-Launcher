@@ -1,113 +1,86 @@
 # Agent Launcher
 
-一个专为 **Windows** 打造的轻量级本地 AI Agent 统一启动与管理工具，基于 **Tauri v2 + React + TypeScript + Rust** 构建。
+Windows x64 上的本地启动器。把桌面 Agent、命令行工具和常用软件放在一个窗口里，按项目目录启动 CLI，查看运行状态，整理重复入口。
 
-当电脑里安装了越来越多桌面端 AI 工具、CLI 编程助手与本地服务时，Agent Launcher 可以帮你**自动发现、集中管理、实时查看运行状态，并实现一键启动 / 关闭 / 强制清理 / 重启**。
+[下载最新便携版](https://github.com/adolfsu/Agent-Launcher/releases/latest/download/agent-launcher.exe) · [所有版本](https://github.com/adolfsu/Agent-Launcher/releases) · [更新记录](CHANGELOG.md) · [发布指南](docs/portable-release.md)
 
----
+## 第一次使用
 
-## 核心特性
+1. 下载 <kbd>agent-launcher.exe</kbd>，保存到有写入权限的固定目录，双击打开。需要 Windows 10 / 11 x64 和 WebView2 运行时。手动使用只需这一个文件。
+2. 在工作台点「雷达扫描」，勾选要管理的 Agent。也可以点「添加」，指定程序、脚本或 CLI 命令，设置参数和工作目录。
+3. 切到「软件」，点「发现已装软件」。单击图标启动，右键可以打开所在位置、修复路径或整理入口。
+4. 关闭主窗口后程序留在托盘。要彻底退出，请使用托盘菜单。重复启动会唤起已运行的实例。
 
-- **四层自动扫描识别**
-  - 自动扫描 Windows **开始菜单快捷方式（`.lnk`）**、**Microsoft Store 应用（Appx）**、**系统 `PATH` 命令** 以及 **自定义软件安装目录**。
-  - 首次启动自动导入检测到的 Agent，后续新装工具也可随时点击「扫描本机」增量导入。
-- **内置主流 Agent 特征库**
-  - **桌面端 / AI IDE**：Antigravity、Claude Desktop、Codex (Microsoft Store)、Cursor、Windsurf、Trae、TRAE CN、豆包、Kiro、WorkBuddy、DeepSeek Harness、Cherry Studio、LM Studio、AnythingLLM
-  - **CLI 终端类**：Claude Code (`claude`)、Antigravity CLI (`agy`)、Codex CLI (`codex`)、Gemini CLI (`gemini`)、OpenCode、Aider、Qwen Code
-  - **本地服务类**：Ollama、OpenClaw
-- **手动添加与自定义**
-  - CC Switch 和 Magpie 可通过「扫描本机」导入，在「中转 / 路由」中管理。其他中转工具可手动选择此类型。
-  - 支持选择任意 `.exe` / `.cmd` / `.bat` / `.ps1` 或输入 CLI 命令手动录入，支持自定义启动参数、默认工作目录与个人备注。
-- **生命周期一键管控**
-  - 每 2 秒自动刷新运行状态、实例数与内存占用（MB）。
-  - 支持 **启动 / 优雅关闭（自动兜底强杀残留进程树）/ 强制终止 / 一键重启**。
-  - CLI 类 Agent 启动时支持快速选择或记忆最近使用的项目工作目录，自动在 Windows Terminal / PowerShell 中拉起。
-- **系统托盘常驻 & 全局快捷键**
-  - 软件卡片上的「隐藏」让窗口离开桌面并继续在后台运行，「激活」恢复该软件的窗口。默认按 `Ctrl+Alt+H` 隐藏所有已纳管软件的可操作窗口，重复按仍保持隐藏。可在「设置」中更改或禁用这个快捷键。
-  - 关闭窗口自动最小化到系统托盘，点击托盘图标随时呼出。
-  - 默认支持全局快捷键 `Alt+Shift+A` 一键唤起或隐藏到托盘，可在右上角「设置」中自由录制或关闭快捷键。
-- **开机自动后台静默启动**
-  - 在右上角「设置」中开启「开机自动后台静默启动」，点击「保存设置」后生效；关闭并保存即可取消自启动。
-  - 登录 Windows 后自动常驻托盘，不弹出主窗口；手动打开程序仍显示窗口。重复打开会唤起已有实例。
-  - 自启动注册当前可执行文件路径，移动程序后请在新位置重新开启并保存。也可使用 `agent-launcher.exe --silent` 手动静默启动。
-- **单文件更新（Windows x64）**
-  - 面板「设置 → 版本与更新」和托盘提示显示实际运行版本。启动时可静默检查；手动检查也能找到已跳过的版本。
-  - 点「更新并重启」后，启动器从 CNB 或 GitHub 下载并校验新版，替换原路径的 EXE，保留文件名、配置和开机启动路径。它只重启自身。没有安装器，旧版 0.1.1 需手动更换一次 EXE。
+| 默认快捷键 | 操作 |
+| --- | --- |
+| <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>A</kbd> | 显示或隐藏启动器 |
+| <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>H</kbd> | 隐藏已纳管程序的窗口，进程继续运行 |
+| <kbd>Ctrl</kbd> + <kbd>K</kbd> | 搜索 Agent、软件和操作 |
+| <kbd>/</kbd> | 聚焦当前页的搜索框 |
 
----
+前两项是全局快捷键，可在设置里修改或关闭。
 
-## 技术栈
+## 工作台
 
-- **桌面壳 & 后端**：[Tauri v2](https://v2.tauri.app/) (Rust)、`sysinfo`、`tauri-plugin-dialog`
-- **前端**：React 19 + TypeScript + Vite + Tailwind CSS v4 + Lucide Icons
+- 把常用工具钉在快捷栏，拖动图标整理文件夹。工作台显示运行数量、实例状态和内存占用。
+- 启动 CLI 时可以选择最近使用的项目目录。清空目录后，本次使用 Windows 用户目录。
+- 可以逐项启动、关闭或重启。使用「停空闲」前先保存工作，重要程序可加入白名单。批量操作只请求正常退出。
+- 设置中可以启用开机静默启动、调整主题和动效，配置本机代理。移动 EXE 后，请在新位置重新保存开机启动选项。
 
----
+## 软件整理与卸载
 
-## 本地开发与构建（Windows）
+扫描会合并可确定为同一程序的入口，过滤卸载快捷方式，默认把运行库和系统工具放进「系统组件」。找不到某个程序时，可先勾选「显示全部」，再检查「已隐藏」。
 
-### 前置环境
-- [Node.js](https://nodejs.org/) (LTS)
-- [Rust](https://www.rust-lang.org/tools/install) (MSVC toolchain)
-- Visual Studio Build Tools（包含「使用 C++ 的桌面开发」工作负载）
-- Windows 系统自带 WebView2 运行时（Windows 10/11 通常已预装）
+- 切换「按分类」和「按分组」查看列表。新建分组后，拖入软件即可。工作台的 Agent 文件夹单独管理。
+- 右键可改名、改分类、隐藏、合并或拆分打开方式。重新扫描会保留人工调整。「软件选项」中的「清除人工修正」另行确认。
+- **卸载前请先保存工作并关闭目标软件。** 右键选择「卸载软件」，核对产品和路径。点击卸载方式即开始执行，厂商可能另行要求确认或管理员权限。
 
-### 安装依赖与运行
+| 软件类型 | 普通卸载 | 干净卸载 |
+| --- | --- | --- |
+| 可确认的安装版或 MSI | 运行官方卸载器，数据保留取决于厂商选项 | 官方卸载后，按归属证据清理专属残留 |
+| 可确认的独立便携程序 | 只移除列表入口 | 将整个专属目录移入回收站，可能包含个人文件 |
+| 商店应用或归属不明确的入口 | 转到 Windows 已安装应用 | 由 Windows 处理 |
 
-```bash
-# 1. 安装前端依赖
-npm install
+疑似残留默认保留。部分卸载器已损坏的程序会提供需要再次确认的「强制移除」。启动器清理的文件可到回收站查找，注册表备份位置见结果页。备份不覆盖厂商卸载器自行删除的数据。
 
-# 2. 启动开发模式（热更新）
+## 更新与本机数据
+
+在「设置 → 版本与更新」中检查更新。点击「更新并重启」后，启动器验证更新清单签名和文件哈希，再原位替换程序。手动升级时，先退出托盘实例，再替换原路径的 EXE。
+
+配置和软件目录位于 `%APPDATA%\AgentLauncher\`。迁移前请先退出程序并备份。检查更新会访问 CNB 或 GitHub，可以关闭启动时自动检查。
+
+| 位置 | 内容 |
+| --- | --- |
+| `config.json` | Agent、启动参数、目录和偏好设置 |
+| `software.json` | 本机软件目录 |
+| `workspace.json` | 分组、隐藏和人工识别修正 |
+| `UninstallBackups\` | 卸载前快照和相关备份，可能包含本机路径 |
+
+请勿将上述目录随问题报告或源码公开。使用 Windows 当前账户保护的凭据在换机后可能需要重新填写。
+
+## 本地开发
+
+使用 React、TypeScript、Vite、Tailwind CSS 和 Tauri 2。请在 Windows x64 安装 Node.js 24 或更新版本、Rust 稳定版 MSVC 工具链、Visual Studio C++ 桌面生成工具和 WebView2。
+
+```powershell
+npm ci
 npm run tauri dev
-
-# 3. 编译生产版本（单文件可执行程序）
-npm run tauri build -- --no-bundle
 ```
 
-编译完成后，可执行文件位于：
-`src-tauri/target/release/agent-launcher.exe`
+启动开发版前请从托盘退出已运行的实例。前端位于 `src/`，Windows 集成和软件管理位于 `src-tauri/src/`，版本和发布脚本位于 `scripts/`。
 
----
-
-发布签名、版本同步和两个站的上传步骤见 [单文件发版说明](docs/portable-release.md)。
-
-## 项目结构
-
-```text
-.
-├── src/                        # React + TypeScript 前端界面
-│   ├── App.tsx                 # 主界面、筛选与状态轮询
-│   ├── components/
-│   │   ├── AgentCard.tsx       # Agent 状态卡片与启停控制
-│   │   ├── AddEditModal.tsx    # 手动添加 / 编辑弹窗
-│   │   ├── ScanModal.tsx       # 自动扫描与目录管理弹窗
-│   │   ├── CliLaunchModal.tsx  # CLI 项目工作目录选择弹窗
-│   │   └── SettingsModal.tsx   # 开机启动、全局快捷键与设置弹窗
-│   └── types/agent.ts          # TypeScript 类型定义
-├── src-tauri/                  # Rust / Tauri v2 后端
-│   ├── Cargo.toml
-│   ├── tauri.conf.json
-│   └── src/
-│       ├── lib.rs              # Tauri 命令注册与系统托盘
-│       ├── models.rs           # 数据模型与默认配置
-│       ├── registry.rs         # 内置 Agent 特征库
-│       ├── scanner.rs          # Windows 多维度扫描引擎
-│       ├── process.rs          # 进程状态监控与启停控制
-│       └── storage.rs          # 本地配置读写
-├── LICENSE
-└── README.md
+```powershell
+npm run lint
+npm test
+npm run build
+cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
+cargo test --locked --manifest-path src-tauri/Cargo.toml
+cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+npm run release:build
 ```
 
----
+默认产物为 `src-tauri/target/release/agent-launcher.exe`。本地构建不需要发布私钥。常规测试会跳过依赖本机软件、真实 Windows 环境或签名产物的检查，详见[发布指南](docs/portable-release.md)。
 
-## 隐私与数据存储
+## 许可
 
-- 软件列表、路径和设置保留在本机。检查更新会访问 CNB 或 GitHub，不上传软件列表；可在设置中关闭启动时自动检查。
-- 所有配置与个人备注均保存在当前用户的本地目录：`%APPDATA%\AgentLauncher\config.json`。
-- 开机启动注册信息由 Windows 管理，设置页面每次打开时读取当前注册状态。
-
----
-
-## License
-
-[MIT](./LICENSE)
+[MIT](LICENSE)。卸载残留分级与备份流程参考 [Bulk Crap Uninstaller](https://github.com/BCUninstaller/Bulk-Crap-Uninstaller)、Revo Uninstaller 和 Geek Uninstaller 的使用方式。

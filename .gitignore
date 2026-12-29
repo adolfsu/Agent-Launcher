@@ -13,6 +13,10 @@ dist/
 dist-ssr/
 release-manifests/
 *.local
+/HANDOFF.md
+*.zip
+*.exe
+*.pdb
 
 # Rust / Tauri build artifacts
 src-tauri/target/
@@ -21,6 +25,19 @@ src-tauri/gen/schemas/
 # User local runtime data (just in case)
 *.user.json
 config.json
+software.json
+workspace.json
+UninstallBackups/
+*.reg
+*.bak
+.env
+.env.*
+!.env.example
+*.dpapi
+*.pem
+*.key
+*.pfx
+*.p12
 
 # Editor & OS files
 .vscode/*

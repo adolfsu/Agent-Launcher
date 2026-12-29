@@ -43,7 +43,13 @@ fn exercise() -> io::Result<()> {
         return replacement::replace_and_start(&exe, staged, true);
     }
     if arg.as_deref() == Some("--after-portable-update".as_ref()) {
-        let pending = replacement::wait_for_previous()?.unwrap();
+        let hang = exe.with_file_name("hang-init").is_file();
+        let pending = if hang {
+            replacement::wait_for_previous_with_timeout(500)?
+        } else {
+            replacement::wait_for_previous()?
+        }
+        .unwrap();
         assert!(std::env::args_os().any(|s| s == "--silent"));
         assert!(fs::read(&exe)?.ends_with(B));
         assert_eq!(fs::read(exe.with_file_name("config.json"))?, CONFIG);
@@ -53,13 +59,18 @@ fn exercise() -> io::Result<()> {
         if exe.with_file_name("fail-init").is_file() {
             std::process::exit(23);
         }
+        if hang {
+            thread::sleep(Duration::from_secs(20));
+            return Err(io::Error::other("unconfirmed update was not stopped"));
+        }
         pending.confirm()?;
         fs::write(exe.with_file_name("new-ready"), b"ready")?;
         return Ok(());
     }
     let temp = tempfile::tempdir()?;
-    for fail in [false, true] {
-        let dir = temp.path().join(format!("路径 with spaces {fail}"));
+    for mode in ["success", "fail-init", "hang-init"] {
+        let fail = mode != "success";
+        let dir = temp.path().join(format!("路径 with spaces {mode}"));
         fs::create_dir(&dir)?;
         let original = dir.join("改过名字.exe");
         let next = dir.join("fixture-B.bin");
@@ -72,7 +83,7 @@ fn exercise() -> io::Result<()> {
         }
         fs::write(dir.join("config.json"), CONFIG)?;
         if fail {
-            fs::write(dir.join("fail-init"), b"")?;
+            fs::write(dir.join(mode), b"")?;
         }
         assert!(Command::new(&original)
             .arg("--fixture-old")
@@ -95,7 +106,7 @@ fn exercise() -> io::Result<()> {
             .flatten()
             .any(|e| e.file_name().to_string_lossy().contains("previous-")));
     }
-    println!("portable_handoff: initialized update committed; crashed update restored and relaunched at the original path");
+    println!("portable_handoff: initialized update committed; crashed and stalled updates restored and relaunched at the original path");
     Ok(())
 }
 fn main() {

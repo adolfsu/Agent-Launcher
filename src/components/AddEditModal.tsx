@@ -19,6 +19,8 @@ export function AddEditModal({ initial, onClose, onSave }: AddEditModalProps) {
   const [processNames, setProcessNames] = useState(initial?.process_names.join(', ') ?? '');
   const [description, setDescription] = useState(initial?.description ?? '');
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState('');
+  const isScript = (path: string) => /\.(cmd|bat|ps1)$/i.test(path.trim());
 
   const pickExecutable = async () => {
     const selected = await open({
@@ -31,6 +33,8 @@ export function AddEditModal({ initial, onClose, onSave }: AddEditModalProps) {
     });
     if (typeof selected === 'string') {
       setExecutablePath(selected);
+      if (isScript(selected)) setLaunchMode('cli_terminal');
+      setSaveError('');
       const fileName = selected.split(/[/\\]/).pop() ?? '';
       if (!name.trim() && fileName) {
         setName(fileName.replace(/\.(exe|cmd|bat|ps1)$/i, ''));
@@ -55,6 +59,12 @@ export function AddEditModal({ initial, onClose, onSave }: AddEditModalProps) {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim() || !executablePath.trim()) return;
+    if (saving) return;
+    if (launchMode === 'executable' && isScript(executablePath)) {
+      setSaveError('脚本需要选择「终端中启动 (CLI)」');
+      return;
+    }
+    setSaveError('');
     setSaving(true);
     try {
       const parsedProcs = processNames
@@ -81,6 +91,8 @@ export function AddEditModal({ initial, onClose, onSave }: AddEditModalProps) {
         is_auto_detected: !retargeted && (initial?.is_auto_detected ?? false),
       });
       onClose();
+    } catch (e) {
+      setSaveError('保存失败，请检查后重试。' + String(e));
     } finally {
       setSaving(false);
     }
@@ -88,13 +100,13 @@ export function AddEditModal({ initial, onClose, onSave }: AddEditModalProps) {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-      <div className="theme-modal-surface animate-modal-spring w-full max-w-lg rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl">
+      <div className="theme-modal-surface animate-modal-spring max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl">
         <div className="flex items-center justify-between">
           <h2 className="text-lg font-semibold text-slate-100">
             {initial ? '编辑 Agent' : '手动添加 Agent'}
           </h2>
           <button
-            onClick={onClose}
+            disabled={saving} onClick={onClose}
             className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
           >
             <X className="h-5 w-5" />
@@ -157,7 +169,10 @@ export function AddEditModal({ initial, onClose, onSave }: AddEditModalProps) {
               <input
                 required
                 value={executablePath}
-                onChange={(e) => setExecutablePath(e.target.value)}
+                onChange={(e) => {
+                  setExecutablePath(e.target.value);
+                  if (launchMode === 'executable' && isScript(e.target.value)) setLaunchMode('cli_terminal');
+                }}
                 placeholder="例如：C:\Program Files\...\Agent.exe 或 agy"
                 className="flex-1 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-indigo-500"
               />
@@ -225,10 +240,11 @@ export function AddEditModal({ initial, onClose, onSave }: AddEditModalProps) {
             />
           </div>
 
+          {saveError && <p role="alert" className="break-all text-xs text-rose-300">{saveError}</p>}
           <div className="flex justify-end gap-2 pt-2">
             <button
               type="button"
-              onClick={onClose}
+              disabled={saving} onClick={onClose}
               className="rounded-xl border border-slate-700 px-4 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800"
             >
               取消

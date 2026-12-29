@@ -107,10 +107,7 @@ pub(crate) fn apply(cfg: &mut LauncherConfig, action: FolderAction) -> Result<()
                 .iter()
                 .flat_map(|f| f.agent_ids.iter().map(String::as_str))
                 .collect();
-            let has_ungrouped = cfg
-                .agents
-                .iter()
-                .any(|a| !grouped.contains(a.id.as_str()));
+            let has_ungrouped = cfg.agents.iter().any(|a| !grouped.contains(a.id.as_str()));
             if !has_ungrouped {
                 return Err(if cfg.folders.is_empty() {
                     "暂无可整理的软件".into()

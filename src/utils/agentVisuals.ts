@@ -1,4 +1,4 @@
-import type { AgentEntry, AgentKind } from '../types/agent';
+import type { AgentEntry } from '../types/agent';
 
 export type BrandIconKey =
   | 'claude'
@@ -173,7 +173,7 @@ const BRAND_RULES: BrandRule[] = [
     accentBarClass: 'bg-blue-400/80',
   },
   {
-    match: (sig, name) => sig === 'opencode-cli' || name.includes('opencode'),
+    match: (sig, name) => sig === 'opencode-desktop' || sig === 'opencode-cli' || name.includes('opencode'),
     monogram: 'OC',
     brandKey: 'opencode',
     family: 'opencode',
@@ -311,13 +311,3 @@ export function resolveNativeIcon(
 
   return { src: icons[preferred.id], inherited: true };
 }
-
-export const GROUP_ORDER: { key: 'pinned' | AgentKind; label: string }[] = [
-  { key: 'pinned', label: '置顶常用' },
-  { key: 'desktop', label: '桌面端应用' },
-  { key: 'cli', label: 'CLI 命令行' },
-  { key: 'router', label: '中转 / 路由' },
-  { key: 'service', label: '本地服务' },
-  { key: 'vpn', label: 'VPN / 代理' },
-  { key: 'custom', label: '自定义软件' },
-];

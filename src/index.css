@@ -9,8 +9,6 @@
   color-scheme: dark;
   --shell-bg: #10162c;
   --shell-border: rgba(255, 255, 255, 0.18);
-  --topbar-bg: transparent;
-  --footer-bg: transparent;
 
   --ambient-one: #655bff;
   --ambient-two: #00bcb4;
@@ -75,8 +73,6 @@
   color-scheme: light;
   --shell-bg: #dce8f8;
   --shell-border: rgba(255, 255, 255, 0.72);
-  --topbar-bg: transparent;
-  --footer-bg: transparent;
 
   --ambient-one: #9cbbff;
   --ambient-two: #93e4e4;
@@ -304,16 +300,6 @@
   color: var(--text-primary);
 }
 
-/* Equalizer Activity Bars */
-@keyframes eq-wave {
-  0%, 100% { transform: scaleY(0.32); }
-  50% { transform: scaleY(1); }
-}
-.eq-bar {
-  transform-origin: bottom;
-  animation: eq-wave 1.1s ease-in-out infinite;
-}
-
 /* Modal Spring Entrance */
 @keyframes modal-spring-in {
   0% { opacity: 0; transform: scale(0.95) translateY(6px); }
@@ -397,3 +383,121 @@
 .dock-scroll:hover::-webkit-scrollbar-thumb {
   background: rgba(148, 163, 184, 0.3);
 }
+
+.spatial-shell[data-paused=true] *, .spatial-shell[data-static=true] .ambient-backdrop > * { animation-play-state: paused !important; will-change:auto; }
+.spatial-shell[data-static=true] .spatial-bento { backdrop-filter:none; }
+
+.software button:enabled { cursor: pointer; }
+.software button:disabled { opacity: 0.5; }
+.software button:focus-visible {
+  outline: 2px solid var(--status-proxy);
+  outline-offset: -2px;
+}
+.software-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.software-actions > button,
+.software-dialog select,
+.software-dialog input[type="text"] {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  padding: 7px 11px;
+  border-radius: 11px;
+  background: var(--tile-bg);
+  border: 1px solid var(--tile-border);
+  color: var(--text-primary);
+}
+.software-dialog {
+  border: 1px solid var(--bento-border);
+  border-radius: 18px;
+  background: var(--surface-popover);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-tile-hover);
+  max-height: calc(100% - 24px);
+}
+.software-dialog::backdrop { background: rgb(5 10 25 / 45%); }
+.software-dialog.context { margin: 0; inset: auto; }
+.software-dialog.context::backdrop { background: transparent; }
+.software-dialog .software-actions > button { padding: 6px 9px; }
+.software-dialog select { cursor: pointer; }
+.software-dialog option { background: Canvas; color: CanvasText; }
+.software-actions > button:enabled:hover { background: var(--tile-bg-hover); }
+.software-actions > button.danger { color: var(--status-danger); }
+.software-actions > button.primary:enabled {
+  color: var(--pill-active-text);
+  background: var(--pill-active-bg);
+}
+.software-row { color: var(--text-secondary); }
+.software-new { color: var(--status-proxy); }
+.software-tile,
+.software-row > button,
+.software-new { transition: background 120ms, box-shadow 120ms; }
+.software-row:hover > button:first-child,
+.software-new:hover,
+.software-tile:hover,
+.software-tile:focus-within { background: var(--tile-bg); }
+.software-tile:hover,
+.software-row > button[aria-pressed="true"] { box-shadow: inset 0 0 0 1px var(--tile-border); }
+.software-row > button[aria-pressed="true"] {
+  background: var(--tile-bg-hover);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.software-row[data-target="true"] > button:first-child {
+  background: var(--status-proxy-bg);
+  box-shadow: inset 0 0 0 1.5px var(--status-proxy);
+}
+
+.software-switch {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  background: var(--tile-bg);
+  border-radius: 12px;
+  padding: 3px;
+  margin: 6px 2px 10px;
+  color: var(--text-muted);
+}
+.software-switch button { padding: 6px 0; border-radius: 9px; }
+.software-switch [aria-pressed="true"] { color: var(--pill-active-text); background: var(--pill-active-bg); }
+.software-mode, .software-remove {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  padding: 7px 8px;
+  gap: 7px;
+  border-radius: 9px;
+  text-align: left;
+}
+.software-mode:hover { background: var(--tile-bg-hover); }
+.software-remove { color: var(--status-danger); border-top: 1px solid var(--divider); border-radius: 0 0 9px 9px; }
+.software-remove:hover { background: color-mix(in srgb, var(--status-danger) 9%, transparent); }
+.software-badge {
+  font-size: 10px;
+  line-height: 13px;
+  margin-top: -4px;
+  color: var(--status-busy);
+}
+.software-tile:has(.software-badge) .line-clamp-2 { -webkit-line-clamp: 1; }
+.software-dialog { overflow-y: auto; max-width: calc(100% - 24px); }
+.software-dialog summary { cursor: pointer; }
+.removal-choice {
+  display: flex;
+  flex-direction: column;
+  text-align: left;
+  gap: 8px;
+  color: var(--text-muted);
+  background: var(--tile-bg);
+  border: 1px solid var(--tile-border);
+  border-radius: 14px;
+  padding: 16px;
+  line-height: 1.65;
+}
+.removal-choice b { color: var(--text-primary); font-size: 14px; display: flex; align-items: center; gap: 6px; }
+.removal-choice svg { width: 17px; height: 17px; }
+.removal-choice.recommended { border-color: var(--status-proxy); background: color-mix(in srgb, var(--status-proxy) 9%, transparent); }
+.removal-choice:hover { background: var(--tile-bg-hover); }
+.removal-choice.recommended b { color: var(--status-proxy); }
