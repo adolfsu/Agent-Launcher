@@ -9,6 +9,7 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 use sysinfo::{Process, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+pub(crate) mod elevation;
 mod idle;
 use idle::ActivityHistory;
 pub(crate) use idle::IdleStopResult;
@@ -623,7 +624,7 @@ pub(crate) fn resolve_program(
 }
 
 enum LaunchPlan {
-    Program(Command),
+    Program(Command, bool),
     Terminal(crate::cli::TerminalLaunch),
     Store(crate::store_app::StoreApp, String),
 }
@@ -652,13 +653,20 @@ fn check_executable(path: &Path) -> Result<(), String> {
 }
 
 impl LaunchPlan {
-    fn prepare(agent: &AgentEntry, override_dir: Option<&str>) -> Result<Self, String> {
+    fn prepare(
+        agent: &AgentEntry,
+        override_dir: Option<&str>,
+        admin: bool,
+    ) -> Result<Self, String> {
         let dir = working_directory(override_dir, agent.working_dir.as_deref())?.map(PathBuf::from);
         let path = agent.executable_path.trim();
         if path.is_empty() || path.contains('\0') {
             return Err("启动目标无效".into());
         }
         if agent.launch_mode == LaunchMode::Appx {
+            if admin {
+                return Err("商店应用由 Windows 激活".into());
+            }
             parse_windows_args(&agent.args)?;
             return Ok(Self::Store(
                 crate::store_app::StoreApp::prepare(path)?,
@@ -680,6 +688,7 @@ impl LaunchPlan {
                     return crate::cli::terminal_command(
                         agent,
                         program,
+                        admin,
                         args,
                         dir.as_deref().unwrap_or(Path::new(".")),
                     )
@@ -712,16 +721,14 @@ impl LaunchPlan {
         if let Some(dir) = dir {
             cmd.current_dir(dir);
         }
-        Ok(Self::Program(cmd))
+        Ok(Self::Program(cmd, admin))
     }
 
     fn launch(&mut self, restarting: bool) -> Result<(), String> {
         match self {
             Self::Terminal(terminal) => return terminal.launch(),
-            Self::Program(cmd) => {
-                cmd.spawn().map_err(|e| {
-                    format!("启动 {} 失败：{e}", cmd.get_program().to_string_lossy())
-                })?;
+            Self::Program(cmd, admin) => {
+                elevation::spawn_target(cmd, *admin, || {})?;
             }
             Self::Store(app, args) => {
                 for attempt in 0..=usize::from(restarting) {
@@ -764,8 +771,12 @@ impl LaunchPlan {
     }
 }
 
-pub fn start_agent(agent: &AgentEntry, override_dir: Option<String>) -> Result<(), String> {
-    LaunchPlan::prepare(agent, override_dir.as_deref())?.launch(false)
+pub fn start_agent(
+    agent: &AgentEntry,
+    override_dir: Option<String>,
+    admin: bool,
+) -> Result<(), String> {
+    LaunchPlan::prepare(agent, override_dir.as_deref(), admin)?.launch(false)
 }
 
 struct ProcessTarget {
@@ -962,7 +973,7 @@ pub fn restart_agent(
     override_dir: Option<String>,
     confirm: impl FnOnce() -> bool,
 ) -> Result<StopOutcome, String> {
-    let mut plan = LaunchPlan::prepare(agent, override_dir.as_deref())?;
+    let mut plan = LaunchPlan::prepare(agent, override_dir.as_deref(), false)?;
     let outcome = stop_agent(agent, false, confirm)?;
     if outcome != StopOutcome::Cancelled {
         plan.launch(true)?;

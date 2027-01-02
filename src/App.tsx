@@ -132,7 +132,7 @@ export function App() {
   const [shortcutWarning, setShortcutWarning] = useState<string | null>(null);
 
   const [editingAgent, setEditingAgent] = useState<AgentEntry | null | undefined>(undefined);
-  const [cliTarget, setCliTarget] = useState<AgentEntry | null>(null);
+  const [cliTarget, setCliTarget] = useState<{ agent: AgentEntry; admin: boolean } | null>(null);
   const [openFolderId, setOpenFolderId] = useState<string | null>(null);
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [creatingFolderBusy, setCreatingFolderBusy] = useState(false);
@@ -352,9 +352,9 @@ export function App() {
     setBusyIds((prev) => ({ ...prev, [id]: val }));
   };
 
-  const handleStart = async (agent: AgentEntry) => {
+  const handleStart = async (agent: AgentEntry, admin = false) => {
     if (agent.launch_mode === 'cli_terminal') {
-      setCliTarget(agent);
+      setCliTarget({ agent, admin });
       return;
     }
     setAgentBusy(agent.id, true);
@@ -363,6 +363,7 @@ export function App() {
         invoke<LauncherConfig>('start_agent', {
           id: agent.id,
           workingDir: null,
+          admin,
         }),
       );
       showNotice(`已启动 ${agent.name}`);
@@ -374,13 +375,14 @@ export function App() {
     }
   };
 
-  const handleCliLaunch = async (agent: AgentEntry, dir: string) => {
+  const handleCliLaunch = async (agent: AgentEntry, dir: string, admin: boolean) => {
     setAgentBusy(agent.id, true);
     try {
       await runFullConfigMutation(() =>
         invoke<LauncherConfig>('start_agent', {
           id: agent.id,
           workingDir: dir,
+          admin,
         }),
       );
       showNotice(`已在终端启动 ${agent.name}`);
@@ -1347,9 +1349,9 @@ export function App() {
 
       {cliTarget && (
         <CliLaunchModal
-          agent={cliTarget}
+          agent={cliTarget.agent}
           recentDirs={config.recent_dirs}
-          onLaunch={(dir) => handleCliLaunch(cliTarget, dir)}
+          onLaunch={(dir) => handleCliLaunch(cliTarget.agent, dir, cliTarget.admin)}
           onClose={() => setCliTarget(null)}
         />
       )}

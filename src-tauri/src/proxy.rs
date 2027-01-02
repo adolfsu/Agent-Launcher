@@ -607,7 +607,7 @@ pub async fn toggle_system_proxy(
                 .map(|s| s.running)
                 .unwrap_or(false);
             if !running {
-                process::start_agent(vpn_agent, None)?;
+                process::start_agent(vpn_agent, None, false)?;
             }
         }
         enable_when_ready(&targets, Duration::from_secs(8), || {

@@ -1,6 +1,45 @@
 use super::*;
 use crate::models::AgentKind;
 
+#[test]
+#[ignore = "交互式 UAC 验收，设置 LAUNCHER_UAC_EXE 后先取消再允许"]
+fn interactive_elevation_fallback() {
+    let exe = std::env::var("LAUNCHER_UAC_EXE").unwrap();
+    let mut entry = native_cli("uac", &exe, "");
+    entry.launch_mode = LaunchMode::Executable;
+    entry.kind = AgentKind::Desktop;
+    entry.working_dir = Some(Path::new(&exe).parent().unwrap().display().to_string());
+    for cancel in [true, false] {
+        let LaunchPlan::Program(mut cmd, admin) = LaunchPlan::prepare(&entry, None, false).unwrap()
+        else {
+            panic!()
+        };
+        let mut prompted = false;
+        let result = elevation::spawn_target(&mut cmd, admin, || {
+            prompted = true;
+            eprintln!("收到 740，调用 runas，预期取消 = {cancel}");
+        });
+        assert!(prompted);
+        if cancel {
+            assert_eq!(result.unwrap_err(), "已取消管理员授权");
+            eprintln!("已取消管理员授权");
+        } else {
+            let handle = result.unwrap();
+            use windows_sys::Win32::{
+                Foundation::WAIT_TIMEOUT,
+                System::Threading::{GetProcessId, WaitForSingleObject},
+            };
+            assert_eq!(
+                unsafe { WaitForSingleObject(handle.as_raw_handle(), 1500) },
+                WAIT_TIMEOUT
+            );
+            eprintln!("目标正在运行，PID {}", unsafe {
+                GetProcessId(handle.as_raw_handle())
+            });
+        }
+    }
+}
+
 fn native_cli(signature: &str, executable: &str, name: &str) -> AgentEntry {
     AgentEntry {
         id: signature.into(),
@@ -113,7 +152,7 @@ fn scripts_resolve_in_the_terminal_and_are_rejected_in_direct_mode() {
         assert_eq!(resolve_program(path, None, true).unwrap(), script);
         let mut agent = native_cli("example", path, "");
         agent.launch_mode = LaunchMode::Executable;
-        assert!(matches!(LaunchPlan::prepare(&agent, None), Err(e) if e.contains("终端")));
+        assert!(matches!(LaunchPlan::prepare(&agent, None, false), Err(e) if e.contains("终端")));
     }
 }
 

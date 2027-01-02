@@ -34,7 +34,7 @@ interface AgentTileProps {
   onDropOnAgent?: (draggedId: string, targetId: string) => void;
   onPrimaryClick: (agent: AgentEntry) => void;
   onSecondaryClick: (agent: AgentEntry) => void;
-  onStart: (agent: AgentEntry) => void;
+  onStart: (agent: AgentEntry, admin?: boolean) => void;
   onStop: (agent: AgentEntry, force: boolean) => void;
   onRestart: (agent: AgentEntry) => void;
   onWindow: (agent: AgentEntry, show: boolean) => void;
@@ -356,6 +356,21 @@ export function AgentTile({
                           恢复原窗口
                         </>
                       )}
+                    </button>
+                  )}
+
+                  {agent.launch_mode !== 'appx' && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onStart(agent, true);
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+                    >
+                      <ShieldCheck className="h-3.5 w-3.5 text-indigo-400" />
+                      以管理员身份启动
                     </button>
                   )}
 

@@ -264,10 +264,12 @@ pub(super) fn find(id: &str) -> Result<RawSoftwareItem, String> {
         .ok_or("请刷新软件目录".into())
 }
 #[tauri::command]
-pub async fn open_software(id: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || process::start_agent(&find(&id)?.agent()?, None))
-        .await
-        .map_err(|e| e.to_string())?
+pub async fn open_software(id: String, admin: Option<bool>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        process::start_agent(&find(&id)?.agent()?, None, admin.unwrap_or(false))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 #[tauri::command]
 pub async fn open_software_folder(id: String) -> Result<(), String> {

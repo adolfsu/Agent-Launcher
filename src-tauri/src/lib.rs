@@ -904,12 +904,15 @@ async fn start_agent(
     state: State<'_, AppState>,
     id: String,
     working_dir: Option<String>,
+    admin: Option<bool>,
 ) -> Result<LauncherConfig, String> {
     let agent = state.agent(&id)?;
     let dir = working_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || process::start_agent(&agent, dir))
-        .await
-        .map_err(|e| e.to_string())??;
+    tauri::async_runtime::spawn_blocking(move || {
+        process::start_agent(&agent, dir, admin.unwrap_or(false))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     if let Some(dir) = working_dir
         .as_deref()
         .map(str::trim)

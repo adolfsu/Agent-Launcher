@@ -15,7 +15,7 @@ interface Props extends WorkspaceState {
   searchRef: React.Ref<HTMLInputElement>;
   agents: AgentEntry[];
   getIcon: (agent: AgentEntry) => { src: string; inherited: boolean } | null;
-  onStart: (a: AgentEntry) => void;
+  onStart: (a: AgentEntry, admin?: boolean) => void;
   onScan: (item: SoftwareItem) => void;
   onNotice: (message: string, error?: boolean) => void;
   onConfigUpdated: (cfg: LauncherConfig) => void;
@@ -86,7 +86,7 @@ export function WorkspaceView({
       onNotice(String(e), true);
     }
   }
-  function open(item: SoftwareItem) {
+  function open(item: SoftwareItem, admin = false) {
     if (
       item.path.startsWith('component:') ||
       item.path.toLowerCase().includes('\\package cache\\') ||
@@ -100,8 +100,8 @@ export function WorkspaceView({
       return;
     }
     const agent = item.agentId && byId.get(item.agentId);
-    if (agent) onStart(agent);
-    else void invoke('open_software', { id: item.id }).catch((e) => onNotice(String(e), true));
+    if (agent) onStart(agent, admin);
+    else void invoke('open_software', { id: item.id, admin }).catch((e) => onNotice(String(e), true));
   }
   async function apply(item: SoftwareItem, path: string | null, launch: boolean) {
     if (!item.isAgent) {
@@ -248,9 +248,9 @@ export function WorkspaceView({
           prefs={prefs}
           change={change}
           onMove={move}
-          onOpen={(next) => {
+          onOpen={(next, admin) => {
             close();
-            open(next);
+            open(next, admin);
           }}
           onEdit={() => setPopup({ type: 'edit', item: popup.item })}
           onRemove={() => setPopup({ type: 'remove', item: popup.item })}

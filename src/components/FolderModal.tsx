@@ -18,7 +18,7 @@ interface FolderModalProps {
   onMoveToFolder: (agentId: string, folderId: string | null) => void;
   onPrimaryClick: (agent: AgentEntry) => void;
   onSecondaryClick: (agent: AgentEntry) => void;
-  onStart: (agent: AgentEntry) => void;
+  onStart: (agent: AgentEntry, admin?: boolean) => void;
   onStop: (agent: AgentEntry, force: boolean) => void;
   onRestart: (agent: AgentEntry) => void;
   onWindow: (agent: AgentEntry, show: boolean) => void;

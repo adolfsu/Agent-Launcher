@@ -1,4 +1,4 @@
-import { Eye, EyeOff, FolderOpen, FolderPlus, MapPin, ScanSearch, Trash2, X } from 'lucide-react';
+import { Eye, EyeOff, FolderOpen, FolderPlus, MapPin, ScanSearch, ShieldCheck, Trash2, X } from 'lucide-react';
 import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import type { WorkspaceState } from '../hooks/useWorkspace';
 import type { SoftwareGroup, SoftwareItem } from '../types/workspace';
@@ -163,7 +163,7 @@ export function SoftwareMenu({
   onRepair: () => void;
   onRemove: () => void;
   onEdit: () => void;
-  onOpen: (i: SoftwareItem) => void;
+  onOpen: (i: SoftwareItem, admin?: boolean) => void;
 }) {
   const key = keyOf(item);
   const hidden = prefs.hidden.includes(key);
@@ -239,6 +239,12 @@ export function SoftwareMenu({
         </label>
       }
       <div className="software-actions border-t border-[var(--divider)] pt-3">
+        {!item.missing && !item.component && !item.path.startsWith('shell:') && (
+          <button onClick={() => onOpen(item, true)}>
+            <ShieldCheck className="size-3.5" />
+            以管理员身份启动
+          </button>
+        )}
         <button
           onClick={onReveal ?? undefined}
           disabled={!onReveal}

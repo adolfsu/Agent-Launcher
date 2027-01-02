@@ -34,7 +34,7 @@ interface SpatialTileProps {
   onDropOnAgent?: (draggedId: string, targetId: string) => void;
   onPrimaryClick: (agent: AgentEntry) => void;
   onSecondaryClick: (agent: AgentEntry) => void;
-  onStart: (agent: AgentEntry) => void;
+  onStart: (agent: AgentEntry, admin?: boolean) => void;
   onStop: (agent: AgentEntry, force: boolean) => void;
   onRestart: (agent: AgentEntry) => void;
   onWindow: (agent: AgentEntry, show: boolean) => void;
@@ -99,7 +99,7 @@ export function SpatialTile({
     if (!rect) return;
     const spaceBelow = window.innerHeight - rect.bottom;
     const right = Math.max(12, window.innerWidth - rect.right);
-    if (spaceBelow < 280 && rect.top > spaceBelow) {
+    if (rect.top > spaceBelow) {
       setMenuPos({ bottom: window.innerHeight - rect.top + 6, right });
     } else {
       setMenuPos({ top: rect.bottom + 6, right });
@@ -315,6 +315,8 @@ export function SpatialTile({
             style={{
               position: 'fixed',
               top: menuPos.top,
+              maxHeight: window.innerHeight - (menuPos.top ?? menuPos.bottom ?? 0) - 10,
+              overflowY: 'auto',
               bottom: menuPos.bottom,
               right: menuPos.right,
               background: 'var(--surface-popover)',
@@ -323,6 +325,20 @@ export function SpatialTile({
             }}
             className="z-50 w-44 rounded-2xl border p-1.5 text-xs shadow-2xl backdrop-blur-xl"
           >
+            {agent.launch_mode !== 'appx' && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  setMenuOpen(false);
+                  onStart(agent, true);
+                }}
+                className="flex w-full cursor-pointer items-center gap-2 rounded-xl px-2.5 py-1.5 text-left hover:bg-indigo-500/15"
+              >
+                <ShieldCheck className="h-3.5 w-3.5 text-indigo-400" />
+                以管理员身份启动
+              </button>
+            )}
             {!running ? (
               <button
                 type="button"

@@ -1,3 +1,4 @@
+use crate::process::elevation::{spawn_target, CANCELLED};
 use crate::{models::AgentEntry, process::cli_target_key};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
@@ -44,6 +45,8 @@ struct Invocation {
     program: PathBuf,
     args: Vec<String>,
     started: String,
+    #[serde(default)]
+    admin: bool,
 }
 
 // npm's PowerShell 5 and batch shims forward through a second command-line parser.
@@ -98,6 +101,8 @@ pub(crate) struct TerminalLaunch {
     command: Command,
     started: OwnedHandle,
     failed: OwnedHandle,
+    cancelled: OwnedHandle,
+    prompting: OwnedHandle,
 }
 
 impl TerminalLaunch {
@@ -105,8 +110,19 @@ impl TerminalLaunch {
         self.command
             .spawn()
             .map_err(|e| format!("无法打开 CLI 终端：{e}"))?;
-        let events = [self.started.as_raw_handle(), self.failed.as_raw_handle()];
-        match unsafe { WaitForMultipleObjects(2, events.as_ptr(), 0, 12_000) } {
+        let events = [
+            self.started.as_raw_handle(),
+            self.failed.as_raw_handle(),
+            self.cancelled.as_raw_handle(),
+            self.prompting.as_raw_handle(),
+        ];
+        let mut result = unsafe { WaitForMultipleObjects(4, events.as_ptr(), 0, 12_000) };
+        if result == WAIT_OBJECT_0 + 3 {
+            // A pending UAC prompt can outlast terminal startup. Wait for the target's outcome.
+            result = unsafe { WaitForMultipleObjects(3, events.as_ptr(), 0, 180_000) };
+        }
+        match result {
+            n if n == WAIT_OBJECT_0 + 2 => Err(CANCELLED.into()),
             WAIT_OBJECT_0 => Ok(()),
             n if n == WAIT_OBJECT_0 + 1 => Err("CLI 启动失败，具体错误已显示在终端中".into()),
             _ => Err("终端未确认 CLI 已启动，请检查终端中的错误提示".into()),
@@ -117,6 +133,7 @@ impl TerminalLaunch {
 pub fn terminal_command(
     agent: &AgentEntry,
     mut program: PathBuf,
+    admin: bool,
     mut args: Vec<String>,
     dir: &Path,
 ) -> Result<TerminalLaunch, String> {
@@ -166,11 +183,14 @@ pub fn terminal_command(
     };
     let started = event(&id)?;
     let failed = event(&format!("{id}.failed"))?;
+    let cancelled = event(&format!("{id}.cancelled"))?;
+    let prompting = event(&format!("{id}.prompting"))?;
     let payload = STANDARD.encode(
         serde_json::to_vec(&Invocation {
             program,
             args,
             started: id,
+            admin,
         })
         .map_err(|e| e.to_string())?,
     );
@@ -212,6 +232,8 @@ pub fn terminal_command(
         command: cmd,
         started,
         failed,
+        cancelled,
+        prompting,
     })
 }
 
@@ -269,10 +291,13 @@ pub fn run_session() -> Option<i32> {
         };
         let started = open(&invocation.started)?;
         let failed = open(&format!("{}.failed", invocation.started))?;
-        let result = invocation.run(&started);
-        if result.is_err() {
+        let cancelled = open(&format!("{}.cancelled", invocation.started))?;
+        let prompting = open(&format!("{}.prompting", invocation.started))?;
+        let result = invocation.run(&started, &prompting);
+        if let Err(e) = &result {
+            let event = if e == CANCELLED { &cancelled } else { &failed };
             unsafe {
-                SetEvent(failed.as_raw_handle());
+                SetEvent(event.as_raw_handle());
             }
         }
         result
@@ -287,7 +312,7 @@ pub fn run_session() -> Option<i32> {
 }
 
 impl Invocation {
-    fn run(&self, started: &OwnedHandle) -> Result<i32, String> {
+    fn run(&self, started: &OwnedHandle, prompting: &OwnedHandle) -> Result<i32, String> {
         let mut cmd = self.command();
         let output = || File::options().read(true).write(true).open("CONOUT$");
         cmd.stdin(Stdio::from(
@@ -299,12 +324,22 @@ impl Invocation {
         ))
         .stdout(Stdio::from(output().map_err(|e| e.to_string())?))
         .stderr(Stdio::from(output().map_err(|e| e.to_string())?));
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("无法运行 {}：{e}", self.program.display()))?;
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, INFINITE};
+        let child = spawn_target(&mut cmd, self.admin, || unsafe {
+            SetEvent(prompting.as_raw_handle());
+        })?;
+        let wait = || {
+            let mut code = 0;
+            if unsafe { WaitForSingleObject(child.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0
+                || unsafe { GetExitCodeProcess(child.as_raw_handle(), &mut code) } == 0
+            {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            Ok(code as i32)
+        };
         if unsafe { WaitForSingleObject(child.as_raw_handle(), 800) } == WAIT_OBJECT_0 {
-            let status = child.wait().map_err(|e| e.to_string())?;
-            if !status.success() {
+            let status = wait()?;
+            if status != 0 {
                 return Err(format!("{} 启动后退出（{status}）", self.program.display()));
             }
         }
@@ -315,7 +350,7 @@ impl Invocation {
         unsafe {
             windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 1);
         }
-        Ok(child.wait().map_err(|e| e.to_string())?.code().unwrap_or(1))
+        wait()
     }
 }
 
@@ -362,6 +397,7 @@ mod tests {
                 program,
                 args,
                 started: String::new(),
+                admin: false,
             }
             .command();
             // Permit this test's local unsigned fixture only in the child; keep the user's policy intact.
