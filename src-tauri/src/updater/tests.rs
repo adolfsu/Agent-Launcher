@@ -40,6 +40,43 @@ fn prepared_release_matches_the_embedded_key_and_both_executables() {
         assert_eq!(bytes.len() as u64, release.size);
         assert_eq!(hex::encode(Sha256::digest(bytes)), release.sha256);
     }
+    // 0.8.2 is the first portable release with this signing key. Exercise the
+    // production update path with the actual signed manifest and binary on loopback.
+    tauri::async_runtime::block_on(async {
+        let bytes = std::fs::read(dir.join("cnb").join(&release.filename)).unwrap();
+        let (base, worker) = server(vec![(200, primary), (200, bytes)]);
+        let cli = local_client();
+        let mut pending = None;
+        let result = check_sources(
+            &cli,
+            &Version::new(0, 8, 2),
+            &mut pending,
+            |_| format!("{base}/latest.json"),
+            embedded_key(),
+        )
+        .await
+        .unwrap();
+        assert!(result.available);
+        let (source, update) = pending.unwrap();
+        assert_eq!(source, Source::Cnb);
+        assert_eq!(update.version, release.version);
+        let tmp = tempfile::tempdir().unwrap();
+        let file = download_mirrors(
+            &cli,
+            source,
+            &update,
+            tmp.path(),
+            |_| format!("{base}/{}", update.filename),
+            |_, _, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(file.as_file().metadata().unwrap().len(), update.size);
+        assert_eq!(
+            worker.join().unwrap(),
+            ["/latest.json", "/agent-launcher.exe"]
+        );
+    });
 }
 
 // The production client only permits HTTPS; these fixtures never leave loopback.

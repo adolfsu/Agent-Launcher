@@ -86,6 +86,7 @@ export function App() {
   const [config, setConfig] = useState<LauncherConfig>({
     revision: -1,
     auto_check_update: true,
+    audio_relay: { enabled: false, warn_before_limit: true },
     skipped_version: null,
     agents: [],
     scan_dirs: [],
@@ -186,7 +187,11 @@ export function App() {
       return cfg;
     }, [],
   );
-  const updates = useLauncherUpdates(config, configReady && workspace.prefs.background && workspace.active, runFullConfigMutation);
+  const updates = useLauncherUpdates(
+    config,
+    configReady && workspace.ready && workspace.prefs.background,
+    runFullConfigMutation,
+  );
   useEffect(() => {
     if (configReady) void invoke('confirm_launcher_ready').catch((e) => showNotice(String(e), true));
   }, [configReady, showNotice]);
@@ -270,7 +275,9 @@ export function App() {
 
   useEffect(() => {
     const unlisten = listen<string>('window-action-error', ({ payload }) => showNotice(payload, true));
+    const relay = listen<string>('audio-relay-notice', ({ payload }) => showNotice(payload));
     return () => {
+      void relay.then((remove) => remove()).catch(() => {});
       void unlisten.then((remove) => remove()).catch(() => {});
     };
   }, [showNotice]);
@@ -1370,6 +1377,7 @@ export function App() {
           currentShortcut={config.toggle_shortcut}
           currentHideShortcut={config.hide_shortcut}
           currentAutoCheck={config.auto_check_update}
+          currentAudioRelay={config.audio_relay}
           currentProxyConfig={config.proxy_config}
           currentStopWhitelist={config.stop_all_whitelist}
           currentTheme={theme}
@@ -1385,9 +1393,10 @@ export function App() {
             autoCheckUpdate,
             proxyConfig: ProxyConfig,
             stopAllWhitelist: string[],
+            audioRelay,
           ) => {
             await runFullConfigMutation(() => invoke<LauncherConfig>('update_settings', {
-              settings: { shortcut, hideShortcut, autostart, autoCheckUpdate, proxyConfig, stopAllWhitelist },
+              settings: { shortcut, hideShortcut, autostart, autoCheckUpdate, proxyConfig, stopAllWhitelist, audioRelay },
             }));
             showNotice('已保存启动器与白名单设置');
             void refreshProxyStatus();

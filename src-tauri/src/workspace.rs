@@ -92,14 +92,6 @@ fn local(path: &Path) -> bool {
     )
 }
 
-fn modified_at(meta: &fs::Metadata) -> Option<u64> {
-    meta.modified()
-        .ok()?
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .map(|value| value.as_secs())
-}
-
 fn extension(path: &Path) -> String {
     path.extension()
         .and_then(|value| value.to_str())

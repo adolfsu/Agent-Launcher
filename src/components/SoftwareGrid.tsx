@@ -8,49 +8,57 @@ import { AgentIconAvatar } from './AgentIconAvatar';
 
 interface GridProps {
   items: SoftwareItem[];
+  iconCache: Map<string, string>;
   agents: Map<string, AgentEntry>;
   getIcon: (agent: AgentEntry) => { src: string; inherited: boolean } | null;
   onOpen: (item: SoftwareItem) => void;
   onManage: (item: SoftwareItem, x: number, y: number) => void;
 }
 
-const iconCache = new Map<string, string>();
+const MAX_MEMORY_ICONS = 128;
 
 function SoftwareIcon({
+  iconCache,
   item,
   index,
   agent,
   getIcon,
 }: {
+  iconCache: GridProps['iconCache'];
   item: SoftwareItem;
   index: number;
   agent?: AgentEntry;
   getIcon: GridProps['getIcon'];
 }) {
-  const [icon, setIcon] = useState(() => iconCache.get(item.id));
+  const [loaded, setLoaded] = useState<{ cache: GridProps['iconCache']; src: string }>();
+  const icon = loaded?.cache === iconCache ? loaded.src : iconCache.get(item.id);
   // Keep each tile's initial batch while it stays mounted, even if the window scrolls.
   const batch = useRef(Math.floor(index / 8));
   useEffect(() => {
-    if (item.isAgent || item.missing || icon !== undefined) return;
+    if (item.isAgent || item.missing || icon) return;
     let disposed = false;
-    const timer = setTimeout(
-      () => {
-        void invoke<string | null>('software_icon', { id: item.id })
-          .then((src) => {
-            iconCache.set(item.id, src ?? '');
-            if (!disposed) setIcon(src ?? '');
-          })
-          .catch(() => {});
-      },
-      40 + batch.current * 55,
-    );
+    const load = async (retry: boolean) => {
+      const src = await invoke<string | null>('software_icon', { id: item.id }).catch(() => null);
+      if (disposed) return;
+      if (!src) {
+        if (retry) timer = setTimeout(() => void load(false), 5000);
+        return;
+      }
+      iconCache.set(item.id, src);
+      if (iconCache.size > MAX_MEMORY_ICONS) {
+        const oldest = iconCache.keys().next();
+        if (!oldest.done) iconCache.delete(oldest.value);
+      }
+      setLoaded({ cache: iconCache, src });
+    };
+    let timer = setTimeout(() => void load(true), 40 + batch.current * 55);
     return () => {
       disposed = true;
       clearTimeout(timer);
     };
-  }, [item.id, item.isAgent, item.missing, icon]);
+  }, [item.id, item.isAgent, item.missing, iconCache, icon]);
 
-  const src = agent ? getIcon(agent)?.src : icon;
+  const src = agent ? getIcon(agent)?.src : !item.missing && icon;
   if (src) return <img className="size-9 object-contain" draggable={false} src={src} alt="" />;
   if (agent) return <AgentIconAvatar agent={agent} size="sm" showBadges={false} />;
   return (
@@ -63,7 +71,7 @@ function SoftwareIcon({
   );
 }
 
-export function SoftwareGrid({ items, agents, getIcon, onOpen, onManage }: GridProps) {
+export function SoftwareGrid({ items, iconCache, agents, getIcon, onOpen, onManage }: GridProps) {
   const container = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
   const [scroll, setScroll] = useState(0);
@@ -134,6 +142,7 @@ export function SoftwareGrid({ items, agents, getIcon, onOpen, onManage }: GridP
             >
               <span className="relative shrink-0">
                 <SoftwareIcon
+                  iconCache={iconCache}
                   item={item}
                   index={index}
                   agent={agents.get(item.agentId ?? '')}

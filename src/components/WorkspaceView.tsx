@@ -43,6 +43,8 @@ export function WorkspaceView({
   change,
 }: Props) {
   const [catalog, setCatalog] = useState<SoftwareCatalog>();
+  // A new catalog must revalidate even an executable replaced at the same path.
+  const iconCache = useMemo(() => catalog && new Map<string, string>(), [catalog]);
   const [query, setQuery] = useState('');
   const [view, setView] = useState('all');
   const [loading, setLoading] = useState(true);
@@ -217,10 +219,11 @@ export function WorkspaceView({
               )}
             </div>
           )}
-          {results.length > 0 ? (
+          {iconCache && results.length > 0 ? (
             <SoftwareGrid
               key={JSON.stringify([view, query])}
               items={results}
+              iconCache={iconCache}
               agents={byId}
               getIcon={getIcon}
               onOpen={open}

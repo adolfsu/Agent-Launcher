@@ -12,7 +12,7 @@
 从项目根目录打开 PowerShell。首次准备环境见 [README](../README.md)。版本以 `src-tauri/Cargo.toml` 为准，Tauri 沿用 Cargo 版本。开始新版本时运行一次以下命令，同步 npm 和 Cargo 清单与锁文件，再补充[更新记录](../CHANGELOG.md)。已有目标版本时跳过升版。
 
 ```powershell
-npm run version:bump -- 0.8.2
+npm run version:bump -- 0.8.3
 ```
 
 使用默认 Cargo 输出路径时，以下命令在 `src-tauri/target/release/` 生成 EXE。构建脚本锁定 Rust 依赖并替换编译诊断中可能带出的用户目录和项目路径。发布前请先退出从该输出路径启动的实例。
@@ -49,7 +49,7 @@ Get-FileHash -Algorithm SHA256 ".\release-manifests\$batch\github\agent-launcher
 
 ## 发布到 GitHub 和 CNB
 
-1. 先核对待发布提交和版本，将源码分支合并到主分支。以该主分支提交创建与程序版本一致的标签，例如 `v0.8.2`。不要让标签指向旧的主分支提交。
+1. 先核对待发布提交和版本，将源码分支合并到主分支。以该主分支提交创建与程序版本一致的标签，例如 `v0.8.3`。不要让标签指向旧的主分支提交。
 2. 在 [GitHub Releases](https://github.com/adolfsu/Agent-Launcher/releases) 准备草稿，使用更新记录填写说明。只上传 `release-manifests/<batch>/github/` 内的 EXE 和清单，文件名保持不变。GitHub 会根据标签生成源码包。
 3. 在 [CNB Releases](https://cnb.cool/adolfsu/Agent-Launcher/-/releases) 使用同一版本标签和 `release-manifests/<batch>/cnb/` 下的两份附件。确认 EXE 可以按标签下载后，再将包含清单的版本设为最新正式版。已发布版本请勿替换为不同构建。
 4. 分别检查 [GitHub 清单](https://github.com/adolfsu/Agent-Launcher/releases/latest/download/latest.json) 和 [CNB 清单](https://cnb.cool/adolfsu/Agent-Launcher/-/releases/latest/download/latest.json) 的版本及下载文件哈希。首次换钥时手动安装并检查清单能否通过验证。后续在使用同一公钥的上一正式版中打开「设置 → 版本与更新」验证升级。

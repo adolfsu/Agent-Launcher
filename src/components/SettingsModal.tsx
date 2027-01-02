@@ -15,7 +15,7 @@ import {
 import { useEffect, useState } from 'react';
 import { LauncherUpdates } from './LauncherUpdates';
 import type { useLauncherUpdates } from '../hooks/useLauncherUpdates';
-import type { AgentEntry, ProxyConfig } from '../types/agent';
+import type { AgentEntry, LauncherConfig, ProxyConfig } from '../types/agent';
 import {
   AMBIENT_SPEED_MAX,
   AMBIENT_SPEED_MIN,
@@ -29,6 +29,7 @@ interface SettingsModalProps {
   currentShortcut: string | null;
   currentHideShortcut: string | null;
   currentAutoCheck: boolean;
+  currentAudioRelay: LauncherConfig['audio_relay'];
   currentProxyConfig: ProxyConfig;
   currentStopWhitelist: string[];
   currentTheme: AppTheme;
@@ -44,6 +45,7 @@ interface SettingsModalProps {
     autoCheck: boolean,
     proxyConfig: ProxyConfig,
     stopAllWhitelist: string[],
+    audioRelay: LauncherConfig['audio_relay'],
   ) => Promise<void>;
   onClose: () => void;
 }
@@ -128,6 +130,7 @@ export function SettingsModal({
   currentShortcut,
   currentHideShortcut,
   currentAutoCheck,
+  currentAudioRelay,
   currentProxyConfig,
   currentStopWhitelist,
   currentTheme,
@@ -146,6 +149,23 @@ export function SettingsModal({
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [autoCheck, setAutoCheck] = useState(currentAutoCheck);
+  const [relay, setRelay] = useState(currentAudioRelay);
+  const [relayStatus, setRelayStatus] = useState('未知');
+  useEffect(() => {
+    if (!currentAudioRelay.enabled || !relay.enabled) return;
+    let disposed = false;
+    const refresh = () => {
+      void invoke<string>('audio_relay_status')
+        .catch(() => '未知')
+        .then((status) => { if (!disposed) setRelayStatus(status); });
+    };
+    refresh();
+    const timer = setInterval(refresh, 3000);
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+    };
+  }, [currentAudioRelay.enabled, relay.enabled]);
   const [proxyDraft, setProxyDraft] = useState<ProxyConfig>(currentProxyConfig);
   const [whitelistDraft, setWhitelistDraft] = useState<string[]>(currentStopWhitelist);
   const [configPath, setConfigPath] = useState('');
@@ -237,6 +257,7 @@ export function SettingsModal({
         autoCheck,
         proxyDraft,
         whitelistDraft,
+        relay,
       );
       onClose();
     } catch (e) {
@@ -357,6 +378,29 @@ export function SettingsModal({
           </div>
 
           <LauncherUpdates state={updates} autoCheck={autoCheck} setAutoCheck={setAutoCheck} />
+          <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4">
+            <label className="flex cursor-pointer items-center justify-between gap-4 text-sm font-medium text-slate-100">
+              AudioRelay 麦克风监控
+              <input type="checkbox" role="switch" className="size-4 accent-indigo-500"
+                checked={relay.enabled} disabled={saving}
+                onChange={(e) => setRelay({ ...relay, enabled: e.target.checked })} />
+            </label>
+            <p className="mt-1 text-xs leading-relaxed text-slate-400">
+              意外断开时提醒你在电脑端重新选择手机。主动断开时静默。
+            </p>
+            {relay.enabled && (
+              <>
+                <label className="mt-3 flex cursor-pointer items-center gap-2 text-xs text-slate-200">
+                  <input type="checkbox" className="accent-indigo-500" checked={relay.warn_before_limit}
+                    disabled={saving} onChange={(e) => setRelay({ ...relay, warn_before_limit: e.target.checked })} />
+                  连接满 55 分钟时提前提醒一次
+                </label>
+                <p className="mt-2 text-xs text-slate-400" role="status">
+                  {currentAudioRelay.enabled ? '手机麦克风 · ' + relayStatus : '保存后开始监控'}
+                </p>
+              </>
+            )}
+          </div>
           <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4">
             <div className="flex items-start justify-between gap-4">
               <div>

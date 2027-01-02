@@ -99,6 +99,7 @@ export interface ScanReport {
 export interface LauncherConfig {
   revision: number;
   auto_check_update: boolean;
+  audio_relay: { enabled: boolean; warn_before_limit: boolean };
   skipped_version: string | null;
   agents: AgentEntry[];
   scan_dirs: string[];

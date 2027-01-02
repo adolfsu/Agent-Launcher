@@ -363,7 +363,21 @@ pub fn software_catalog(
             }
         }
     }
-    let items = LIBRARY.lock().unwrap().clone().unwrap_or_else(|e| {
+    let library = LIBRARY.lock().unwrap().clone();
+    if let Ok(items) = &library {
+        let icons = data("icons");
+        if icons.is_dir() {
+            let paths: std::collections::HashMap<_, _> =
+                items.iter().map(|item| (item.id(), &item.path)).collect();
+            let _guard = ICON_WRITER.lock().unwrap();
+            prune_icons(&icons, MAX_DISK_ICONS, |id, file| {
+                paths
+                    .get(id)
+                    .is_some_and(|path| icon_name(id, Path::new(path)).as_deref() == Some(file))
+            });
+        }
+    }
+    let items = library.unwrap_or_else(|e| {
         warnings.push(e);
         vec![]
     });
@@ -398,6 +412,59 @@ pub async fn open_software_folder(id: String) -> Result<(), String> {
     .map_err(|e| e.to_string())?
 }
 
+const MAX_DISK_ICONS: usize = 256;
+static ICON_WRITER: Mutex<()> = Mutex::new(());
+
+fn icon_name(id: &str, path: &Path) -> Option<String> {
+    let meta = path.metadata().ok()?;
+    Some(format!(
+        "{}-{}-{}.txt",
+        id,
+        meta.last_write_time(),
+        meta.len()
+    ))
+}
+
+// Only remove this application's own cache files, including the old seconds-based keys.
+fn prune_icons(dir: &Path, limit: usize, valid: impl Fn(&str, &str) -> bool) {
+    let Ok(files) = fs::read_dir(dir) else { return };
+    let mut kept = Vec::new();
+    for entry in files.flatten() {
+        let name = entry.file_name();
+        let Some(file) = name.to_str() else { continue };
+        let Some(key) = file.strip_suffix(".txt") else {
+            continue;
+        };
+        let mut parts = key.rsplitn(3, '-');
+        let (Some(size), Some(stamp), Some(id)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if !id
+            .strip_prefix("software-")
+            .is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            || stamp.parse::<u64>().is_err()
+            || size.parse::<u64>().is_err()
+        {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() || unsafe_entry(&meta) {
+            continue;
+        }
+        if valid(id, file) && meta.len() > 0 {
+            kept.push((meta.last_write_time(), entry.path()));
+        } else {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    if kept.len() > limit {
+        kept.sort_unstable_by_key(|(time, _)| std::cmp::Reverse(*time));
+        for (_, path) in kept.into_iter().skip(limit) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn software_icon(id: String) -> Option<String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -406,14 +473,28 @@ pub async fn software_icon(id: String) -> Option<String> {
             return crate::store_app::icon(&item.path);
         }
         let path = Path::new(&item.path);
-        let meta = path.metadata().ok()?;
-        let file = data("icons").join(format!("{}-{}-{}.txt", id, modified_at(&meta)?, meta.len()));
+        let dir = data("icons");
+        let name = icon_name(&id, path)?;
+        let file = dir.join(&name);
         if let Ok(s) = fs::read_to_string(&file) {
-            return Some(s);
+            if s.starts_with("data:image/png;base64,") {
+                return Some(s);
+            }
         }
         let icon = crate::icons::extract_exe_icon(path)?;
-        let _ = fs::create_dir_all(file.parent()?);
-        let _ = fs::write(file, &icon);
+        let _guard = ICON_WRITER.lock().unwrap();
+        if icon_name(&id, path).as_ref() != Some(&name) {
+            return None;
+        }
+        if fs::create_dir_all(&dir).is_ok() {
+            if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(&dir) {
+                use std::io::Write;
+                if tmp.write_all(icon.as_bytes()).is_ok() {
+                    prune_icons(&dir, MAX_DISK_ICONS - 1, |other, _| other != id);
+                    let _ = tmp.persist(file);
+                }
+            }
+        }
         Some(icon)
     })
     .await
@@ -537,6 +618,21 @@ foreach($p in @($env:NOVA_OLD,$env:NOVA_NEW)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icon_cleanup_respects_live_ids_limit_and_unrelated_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        for i in 0..5 {
+            fs::write(root.join(format!("software-{i:016x}-100-20.txt")), b"png").unwrap();
+        }
+        fs::write(root.join("notes.txt"), b"keep").unwrap();
+        let expired = "software-0000000000000001";
+        prune_icons(root, 2, |id, _| id != expired);
+        assert!(!root.join(format!("{expired}-100-20.txt")).exists());
+        assert!(root.join("notes.txt").exists());
+        assert_eq!(fs::read_dir(root).unwrap().count(), 3);
+    }
 
     #[test]
     fn link_batches_prioritize_untried_and_retry_failed_items_without_advancing_them() {

@@ -173,6 +173,8 @@ pub struct LauncherConfig {
     #[serde(default = "auto_check_default")]
     pub auto_check_update: bool,
     #[serde(default)]
+    pub audio_relay: crate::audio_relay::Settings,
+    #[serde(default)]
     pub skipped_version: Option<String>,
     #[serde(default)]
     pub folders: Vec<AgentFolder>,
@@ -211,6 +213,7 @@ impl Default for LauncherConfig {
             toggle_shortcut: default_toggle_shortcut(),
             hide_shortcut: default_hide_shortcut(),
             auto_check_update: true,
+            audio_relay: Default::default(),
             skipped_version: None,
             folders: Vec::new(),
             proxy_config: ProxyConfig::default(),
@@ -236,6 +239,8 @@ mod tests {
         )
         .unwrap();
         assert!(cfg.auto_check_update);
+        assert!(!cfg.audio_relay.enabled);
+        assert!(cfg.audio_relay.warn_before_limit);
         assert_eq!(cfg.skipped_version, None);
         assert_eq!(cfg.hide_shortcut, None);
         assert_eq!(cfg.scan_dirs, [r"E:\Tools"]);

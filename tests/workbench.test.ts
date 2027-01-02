@@ -44,6 +44,7 @@ function makeConfig(agents: AgentEntry[], folders: AgentFolder[] = []): Launcher
   return {
     revision: 0,
     auto_check_update: true,
+    audio_relay: { enabled: false, warn_before_limit: true },
     skipped_version: null,
     agents,
     scan_dirs: [],

@@ -1,3 +1,4 @@
+mod audio_relay;
 mod cli;
 mod credentials;
 mod folders;
@@ -780,6 +781,7 @@ struct SettingsInput {
     hide_shortcut: Option<String>,
     autostart: bool,
     auto_check_update: Option<bool>,
+    audio_relay: Option<audio_relay::Settings>,
     proxy_config: Option<ProxyConfig>,
     stop_all_whitelist: Option<Vec<String>>,
 }
@@ -795,6 +797,7 @@ fn update_settings(
         hide_shortcut,
         autostart,
         auto_check_update,
+        audio_relay,
         proxy_config,
         stop_all_whitelist,
     } = settings;
@@ -807,6 +810,9 @@ fn update_settings(
     }
     if let Some(auto) = auto_check_update {
         next.auto_check_update = auto;
+    }
+    if let Some(settings) = audio_relay {
+        next.audio_relay = settings;
     }
     if let Some(whitelist) = stop_all_whitelist {
         next.stop_all_whitelist = models::normalize_stop_whitelist(whitelist, &next.agents);
@@ -838,6 +844,10 @@ fn update_settings(
             err.push_str(&format!("；恢复快捷键失败: {}", restore_err));
         }
         return Err(err);
+    }
+    if cfg.audio_relay != next.audio_relay {
+        app.state::<audio_relay::Monitor>()
+            .configure(next.audio_relay);
     }
     *cfg = next;
     Ok(cfg.clone())
@@ -1301,7 +1311,10 @@ pub fn run() {
         .manage(updater::UpdaterState::default())
         .manage(icons::IconCache::default())
         .setup(move |app| {
-            app.manage(initial_state(updating));
+            let state = initial_state(updating);
+            let relay_settings = state.config.lock().unwrap().audio_relay;
+            app.manage(state);
+            audio_relay::start(app.handle(), relay_settings);
             let mut logger = tauri_plugin_log::Builder::default().level(log::LevelFilter::Info);
             if !cfg!(debug_assertions) {
                 logger = logger.targets([tauri_plugin_log::Target::new(
@@ -1382,6 +1395,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            audio_relay::audio_relay_status,
             updater::get_app_version,
             updater::check_for_update,
             updater::install_update,
