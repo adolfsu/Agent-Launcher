@@ -83,19 +83,27 @@ pub(super) fn update(
     replace: Option<&str>,
     full: bool,
 ) -> Result<(), String> {
+    update_library(items, replace, full, None)
+}
+
+fn update_library(
+    items: Vec<RawSoftwareItem>,
+    replace: Option<&str>,
+    full: bool,
+    menu: Option<&LinkTimes>,
+) -> Result<(), String> {
     let mut lock = LIBRARY.lock().unwrap();
     let entries = lock.as_mut().map_err(|e| e.clone())?;
     let stored = read_library(&data("software.json"))?;
-    if stored
-        .iter()
-        .map(RawSoftwareItem::id)
-        .ne(entries.iter().map(RawSoftwareItem::id))
-    {
+    if stored != *entries {
         return Err("软件目录已在外部修改，请重启以重新读取".into());
     }
     let mut next = entries.clone();
     if full {
-        next.retain(|r| r.source == "手动添加");
+        next.retain(|r| r.source == "手动添加" || (menu.is_some() && r.source == "开始菜单"));
+    }
+    if let Some(current) = menu {
+        reconcile_links(&mut next, current, &items);
     }
     if let Some(id) = replace {
         let i = next
@@ -105,14 +113,19 @@ pub(super) fn update(
         next.remove(i);
     }
     for item in items {
-        if let Some(old) = next
-            .iter_mut()
-            .find(|r| r.id() == item.id() && r.source == item.source && r.name == item.name)
-        {
+        if let Some(old) = next.iter_mut().find(|r| {
+            r.link == item.link
+                && r.source == item.source
+                && r.name == item.name
+                && r.id() == item.id()
+        }) {
             *old = item;
         } else {
             next.push(item)
         }
+    }
+    if next == *entries {
+        return Ok(());
     }
     let library = Library {
         version: 1,
@@ -180,37 +193,137 @@ fn link_times() -> LinkTimes {
     }
     links
 }
+// Older libraries have no .lnk provenance. Keep their rows until the matching
+// shortcuts have been read, including when migration spans several batches.
+fn reconcile_links(
+    rows: &mut Vec<RawSoftwareItem>,
+    current: &LinkTimes,
+    items: &[RawSoftwareItem],
+) {
+    let replaced: HashSet<_> = items.iter().filter_map(|r| r.link.as_ref()).collect();
+    let known: HashSet<_> = rows.iter().filter_map(|r| r.link.clone()).collect();
+    rows.retain(|row| {
+        if row.source != "开始菜单" {
+            return true;
+        }
+        if let Some(link) = &row.link {
+            return !replaced.contains(link)
+                && (current.contains_key(link) || !matches!(link.try_exists(), Ok(false)));
+        }
+        current.keys().any(|path| {
+            path.file_stem()
+                .is_some_and(|name| name.eq_ignore_ascii_case(&row.name))
+                && !replaced.contains(path)
+                && !known.contains(path)
+        })
+    });
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct LinkIndex {
+    times: LinkTimes,
+    failures: std::collections::BTreeMap<PathBuf, LinkFailure>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LinkFailure {
+    stamp: u64,
+    attempts: u32,
+    retry_at: u64,
+}
+
+impl LinkIndex {
+    fn changes(&self, current: &LinkTimes, now: u64) -> Vec<PathBuf> {
+        let mut pending = vec![];
+        for (path, stamp) in current {
+            if self.times.get(path) == Some(stamp) {
+                continue;
+            }
+            let failure = self.failures.get(path).filter(|f| f.stamp == *stamp);
+            if failure.is_some_and(|f| f.retry_at > now) {
+                continue;
+            }
+            pending.push((failure.map_or((0, 0), |f| (f.attempts, f.retry_at)), path));
+        }
+        // Untried links always get a turn, even if the first 32 repeatedly fail.
+        pending.sort_unstable();
+        pending
+            .into_iter()
+            .take(32)
+            .map(|(_, path)| path.clone())
+            .collect()
+    }
+
+    fn record(
+        &mut self,
+        current: &LinkTimes,
+        attempted: &[PathBuf],
+        items: &[RawSoftwareItem],
+        now: u64,
+    ) {
+        self.times
+            .retain(|path, stamp| current.get(path) == Some(stamp));
+        self.failures
+            .retain(|path, f| current.get(path) == Some(&f.stamp));
+        let succeeded: HashSet<_> = items.iter().filter_map(|i| i.link.as_ref()).collect();
+        for path in attempted {
+            let stamp = current[path];
+            if succeeded.contains(path) {
+                self.times.insert(path.clone(), stamp);
+                self.failures.remove(path);
+            } else {
+                let attempts = self
+                    .failures
+                    .get(path)
+                    .map_or(1, |f| f.attempts.saturating_add(1).min(8));
+                let delay = if attempts == 1 {
+                    0
+                } else {
+                    5 << (attempts - 2)
+                };
+                self.failures.insert(
+                    path.clone(),
+                    LinkFailure {
+                        stamp,
+                        attempts,
+                        retry_at: now + delay,
+                    },
+                );
+            }
+        }
+    }
+}
+
 fn refresh_links() -> Result<Vec<String>, String> {
     let cache = data("start-menu-index.json");
-    let Ok(bytes) = fs::read(&cache) else {
-        return Ok(vec![]);
-    };
-    let Ok(mut previous) = serde_json::from_slice::<LinkTimes>(&bytes) else {
-        return Ok(vec![]);
-    };
+    // A pre-0.8.2 time-only index cannot identify the old target. Rebuild it lazily.
+    let mut index = fs::read(&cache)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<LinkIndex>(&bytes).ok())
+        .unwrap_or_default();
     let current = link_times();
-    if current == previous {
-        return Ok(vec![]);
+    let now = now_secs();
+    let changes = index.changes(&current, now);
+    let (items, warnings) = if changes.is_empty() {
+        (vec![], vec![])
+    } else {
+        discover_sources(&changes)?
+    };
+    let deleted = index
+        .times
+        .keys()
+        .chain(index.failures.keys())
+        .any(|p| !current.contains_key(p));
+    let orphaned = LIBRARY.lock().unwrap().as_ref().is_ok_and(|rows| {
+        rows.iter().any(|r| {
+            r.source == "开始菜单" && r.link.as_ref().is_none_or(|p| !current.contains_key(p))
+        })
+    });
+    if !changes.is_empty() || deleted || orphaned {
+        index.record(&current, &changes, &items, now);
+        update_library(items, None, false, Some(&current))?;
+        save(&cache, &index)?;
     }
-    previous.retain(|path, _| current.contains_key(path));
-    let changes: Vec<_> = current
-        .iter()
-        .filter(|(path, time)| previous.get(*path) != Some(*time))
-        .take(32)
-        .map(|(path, _)| path.clone())
-        .collect();
-    let mut warnings = vec![];
-    if !changes.is_empty() {
-        let (items, w) = discover_sources(&changes)?;
-        if !items.is_empty() {
-            update(items, None, false)?
-        }
-        warnings = w;
-        for path in changes {
-            previous.insert(path.clone(), current[&path]);
-        }
-    }
-    save(&cache, &previous)?;
     Ok(warnings)
 }
 pub fn software_catalog(
@@ -227,17 +340,21 @@ pub fn software_catalog(
         if items.is_empty() {
             return Err("发现结果为空，已保留原目录".into());
         }
-        update(items, None, w.is_empty())?;
+        let mut index = LinkIndex::default();
+        let attempted = snapshot.keys().cloned().collect::<Vec<_>>();
+        index.record(&snapshot, &attempted, &items, now_secs());
+        update_library(items, None, w.is_empty(), Some(&snapshot))?;
         warnings = w;
-        if let Err(e) = save(&data("start-menu-index.json"), &snapshot) {
+        if let Err(e) = save(&data("start-menu-index.json"), &index) {
             warnings.push(e)
         }
     } else if incremental
-        && LIBRARY
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_ok_and(|rows| !rows.is_empty())
+        && (data("start-menu-index.json").exists()
+            || LIBRARY
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_ok_and(|rows| !rows.is_empty()))
     {
         if let Ok(_guard) = SCAN.try_lock() {
             match refresh_links() {
@@ -346,6 +463,7 @@ pub async fn add_software(
             continue;
         }
         let item = RawSoftwareItem {
+            link: None,
             name: path
                 .file_stem()
                 .unwrap_or_default()
@@ -381,6 +499,7 @@ fn relocate(
     item.publisher = None;
     item.version = None;
     item.source = "手动添加".into();
+    item.link = None;
     let agent = item.agent()?;
     update(vec![item], Some(&old), false)?;
     Ok(agent.id)
@@ -418,9 +537,119 @@ foreach($p in @($env:NOVA_OLD,$env:NOVA_NEW)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn link_batches_prioritize_untried_and_retry_failed_items_without_advancing_them() {
+        let current: LinkTimes = (0..36)
+            .map(|n| (PathBuf::from(format!("{n:02}.lnk")), 7))
+            .collect();
+        let mut index = LinkIndex::default();
+        let batch = index.changes(&current, 100);
+        assert_eq!(batch.len(), 32);
+        index.record(&current, &batch, &[], 100);
+        assert!(index.times.is_empty());
+        let next = index.changes(&current, 100);
+        assert_eq!(next[0], PathBuf::from("32.lnk"));
+        index.record(&current, &next, &[], 100);
+        assert_eq!(index.changes(&current, 101).len(), 8);
+        assert_eq!(index.changes(&current, 106).len(), 32);
+    }
+
+    #[test]
+    fn replacing_one_menu_source_preserves_the_other_source_and_manual_rows() {
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("A/Sample.lnk");
+        let second = root.path().join("B/Sample.lnk");
+        let legacy: RawSoftwareItem = serde_json::from_value(serde_json::json!({
+            "name":"Sample", "path":"old.exe", "source":"开始菜单"
+        }))
+        .unwrap();
+        let mut a = legacy.clone();
+        a.link = Some(first.clone());
+        let mut b = legacy.clone();
+        b.link = Some(second.clone());
+        let mut manual = legacy.clone();
+        manual.source = "手动添加".into();
+        let mut rows = vec![a.clone(), b.clone(), legacy, manual.clone()];
+        a.path = "new.exe".into();
+        let current = LinkTimes::from([(first.clone(), 1), (second, 1)]);
+        reconcile_links(&mut rows, &current, &[a]);
+        assert_eq!(rows, [b, manual.clone()]);
+        reconcile_links(&mut rows, &LinkTimes::from([(first, 1)]), &[]);
+        assert_eq!(rows, [manual]);
+    }
+
+    #[test]
+    fn menu_link_retarget_retry_and_delete() {
+        // Isolate both the process-wide library and the Windows menu roots.
+        if std::env::var_os("LAUNCHER_MENU_FIXTURE").is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "workspace::catalog::tests::menu_link_retarget_retry_and_delete",
+                    "--nocapture",
+                ])
+                .env("APPDATA", root.path().join("user"))
+                .env("ProgramData", root.path().join("common"))
+                .env("LAUNCHER_MENU_FIXTURE", root.path())
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let root = PathBuf::from(std::env::var_os("LAUNCHER_MENU_FIXTURE").unwrap());
+        assert_eq!(
+            data("software.json"),
+            root.join("user/AgentLauncher/software.json")
+        );
+        let menu = root.join(r"user\Microsoft\Windows\Start Menu\Programs");
+        fs::create_dir_all(&menu).unwrap();
+        let link = menu.join("Sample.lnk");
+        let first = root.join("First.exe");
+        let second = root.join("Second.exe");
+        let point = |target: &Path| {
+            let status = Command::new("pwsh.exe").args(["-NoProfile", "-NonInteractive", "-Command",
+                "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:TEST_LINK); $s.TargetPath=$env:TEST_TARGET; $s.Save()"])
+                .env("TEST_LINK", &link).env("TEST_TARGET", target).creation_flags(CREATE_NO_WINDOW).status().unwrap();
+            assert!(status.success());
+        };
+        let paths = || {
+            read_library(&data("software.json"))
+                .unwrap()
+                .into_iter()
+                .map(|i| PathBuf::from(i.path))
+                .collect::<Vec<_>>()
+        };
+        save(&data("start-menu-index.json"), &LinkTimes::new()).unwrap();
+        fs::write(&first, "one").unwrap();
+        point(&first);
+        refresh_links().unwrap();
+        assert_eq!(paths(), [first.clone()]);
+        point(&second);
+        refresh_links().unwrap();
+        let retained = paths();
+        fs::write(&second, "two").unwrap();
+        refresh_links().unwrap();
+        let retried = paths();
+        fs::remove_file(link).unwrap();
+        refresh_links().unwrap();
+        assert_eq!(
+            (retained, retried, paths()),
+            (vec![first], vec![second], vec![])
+        );
+    }
+
     #[test]
     fn catalog_preserves_arguments_and_distinct_paths() {
         let item = RawSoftwareItem {
+            link: None,
             name: "Demo".into(),
             path: r"C:\app.exe".into(),
             publisher: None,
@@ -438,6 +667,7 @@ mod tests {
     #[test]
     fn opencode_catalog_entry_is_recognized_before_import() {
         let app = RawSoftwareItem {
+            link: None,
             name: "OpenCode".into(),
             path: r"D:\Apps\Open Code\opencode-desktop.exe".into(),
             publisher: None,

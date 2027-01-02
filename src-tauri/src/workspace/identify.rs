@@ -431,6 +431,7 @@ pub(super) fn merge(
         .map(|a| {
             (
                 RawSoftwareItem {
+                    link: None,
                     args: a.args.clone(),
                     name: a.name.clone(),
                     path: a.executable_path.clone(),

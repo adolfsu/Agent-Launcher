@@ -2,6 +2,7 @@ use super::*;
 
 fn row(name: &str, path: &str, args: &str) -> RawSoftwareItem {
     RawSoftwareItem {
+        link: None,
         name: name.into(),
         path: path.into(),
         args: args.into(),

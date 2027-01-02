@@ -2,9 +2,9 @@ $ErrorActionPreference = 'Stop'
 $OutputEncoding = [Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $items = @(); $warnings = @()
-function Add-Item($name, $path, $publisher, $version, $source, $arguments='') {
+function Add-Item($name, $path, $publisher, $version, $source, $arguments='', $linkPath=$null) {
   if ($name -and $path -match '^[A-Za-z]:[\\].+\.exe$' -and (Test-Path -LiteralPath $path -PathType Leaf)) {
-    $script:items += [PSCustomObject]@{ args=[string]$arguments; name=[string]$name; path=[string]$path; publisher=if($publisher){[string]$publisher}else{$null}; version=if($version){[string]$version}else{$null}; source=[string]$source }
+    $script:items += [PSCustomObject]@{ link=$linkPath; args=[string]$arguments; name=[string]$name; path=[string]$path; publisher=if($publisher){[string]$publisher}else{$null}; version=if($version){[string]$version}else{$null}; source=[string]$source }
   }
 }
 if ($env:NOVA_LINKS) {
@@ -12,7 +12,7 @@ if ($env:NOVA_LINKS) {
   foreach ($link in (ConvertFrom-Json $env:NOVA_LINKS)) {
     try {
       $sc = $shell.CreateShortcut($link)
-      Add-Item ([IO.Path]::GetFileNameWithoutExtension($link)) $sc.TargetPath $null $null '开始菜单' $sc.Arguments
+      Add-Item ([IO.Path]::GetFileNameWithoutExtension($link)) $sc.TargetPath $null $null '开始菜单' $sc.Arguments $link
     } catch { $warnings += '部分开始菜单快捷方式暂时无法读取' }
   }
 } else {
@@ -21,7 +21,7 @@ try {
   foreach ($root in @("$env:APPDATA\Microsoft\Windows\Start Menu\Programs", "$env:ProgramData\Microsoft\Windows\Start Menu\Programs")) {
     if (Test-Path -LiteralPath $root) {
       Get-ChildItem -LiteralPath $root -Filter *.lnk -File -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
-        try { $sc=$shell.CreateShortcut($_.FullName); Add-Item $_.BaseName $sc.TargetPath $null $null '开始菜单' $sc.Arguments } catch { }
+        try { $sc=$shell.CreateShortcut($_.FullName); Add-Item $_.BaseName $sc.TargetPath $null $null '开始菜单' $sc.Arguments $_.FullName } catch { $warnings += '部分开始菜单快捷方式暂时无法读取' }
       }
     }
   }

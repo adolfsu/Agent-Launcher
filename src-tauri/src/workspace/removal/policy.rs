@@ -521,6 +521,7 @@ mod tests {
         let exe = folder.join("Solo.exe");
         fs::write(&exe, b"demo").unwrap();
         let row = RawSoftwareItem {
+            link: None,
             path: display(&exe),
             name: "Solo".into(),
             version: None,

@@ -6,6 +6,7 @@ fn fixture(root: &Path) -> (Plan, RemovalIo) {
     let exe = dir.join("Solo.exe");
     fs::write(&exe, "fixture").unwrap();
     let item = RawSoftwareItem {
+        link: None,
         name: "Solo".into(),
         path: display(&exe),
         args: String::new(),
@@ -364,6 +365,7 @@ class DisposableApp {
         fs::write(p.join("prefs.txt"), "settings").unwrap();
     }
     let row = RawSoftwareItem {
+        link: None,
         name: name.clone(),
         path: display(&exe),
         version: None,

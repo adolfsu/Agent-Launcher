@@ -55,8 +55,10 @@ pub struct SoftwareCatalog {
     pub scanned_at: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 struct RawSoftwareItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    link: Option<PathBuf>,
     #[serde(default)]
     args: String,
     name: String,
