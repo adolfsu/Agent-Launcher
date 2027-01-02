@@ -6,20 +6,28 @@ import { spawnSync } from 'node:child_process';
 
 export const root = fileURLToPath(new URL('../', import.meta.url));
 const publicPath = join(root, 'src-tauri', 'update-public-key.hex');
-const privatePath = () => join(process.env.LOCALAPPDATA, 'AgentLauncher-Signing', 'release-key.dpapi');
+const privatePath = () => join(process.env.LOCALAPPDATA, 'AgentLauncher-Signing', 'release-key-personal.dpapi');
+
+export function runPowerShell(script, options) {
+  const installed = join(process.env.ProgramFiles, 'PowerShell', '7', 'pwsh.exe');
+  const pwsh = existsSync(installed) ? installed : join(process.env.LOCALAPPDATA, 'Microsoft', 'WindowsApps', 'pwsh.exe');
+  const child = spawnSync(pwsh, ['-NoProfile', '-NonInteractive', '-Command', script],
+    { ...options, windowsHide: true, encoding: 'utf8' });
+  if (child.error) throw Error('无法启动 PowerShell 7，请检查安装或应用执行别名。');
+  return child;
+}
+
 function dpapi(bytes, protect) {
   if (process.platform !== 'win32') throw Error('签名密钥需要原 Windows 账户。');
   const operation = protect ? 'Protect' : 'Unprotect';
   const script = [
-    "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Security;",
+    "$ErrorActionPreference='Stop';",
     '$data=[Convert]::FromBase64String([Console]::In.ReadToEnd());',
     '$outputBytes=[System.Security.Cryptography.ProtectedData]::' + operation +
       '($data,$null,[System.Security.Cryptography.DataProtectionScope]::CurrentUser);',
     '[Console]::Out.Write([Convert]::ToBase64String($outputBytes));',
   ].join(' ');
-  const child = spawnSync(join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
-    ['-NoProfile', '-NonInteractive', '-Command', script],
-    { input: bytes.toString('base64'), windowsHide: true, encoding: 'utf8' });
+  const child = runPowerShell(script, { input: bytes.toString('base64') });
   if (child.status !== 0) throw Error('Windows 无法保护或解锁签名密钥，原文件未修改。');
   return Buffer.from(child.stdout.trim(), 'base64');
 }

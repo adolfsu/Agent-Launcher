@@ -31,9 +31,14 @@ npm run release:build
 
 ## 生成并验证签名清单
 
-在原签名账户下执行。更新清单使用 Ed25519 签名，与 Windows Authenticode 代码签名相互独立。维护者可用 `npm run release:key` 核对已有配置。私钥由 Windows 当前账户保护，存放于 `%LOCALAPPDATA%\AgentLauncher-Signing\release-key.dpapi`。请备份原账户的可恢复环境，勿上传私钥或用新密钥覆盖已有更新通道。仓库仅保留 `src-tauri/update-public-key.hex`。
+在个人签名电脑上使用 PowerShell 7，以创建密钥的 Windows 账户执行。更新清单使用 Ed25519 签名，与 Windows Authenticode 代码签名相互独立。仓库只保存公钥 `src-tauri/update-public-key.hex`，构建时会把它编入 EXE。
+
+签名脚本从 `%LOCALAPPDATA%\AgentLauncher-Signing\release-key-personal.dpapi` 读取私钥，用 Windows DPAPI 的 CurrentUser 范围解锁并核对仓库公钥。私钥只保留在本机，禁止提交、打包或上传。旧文件 `release-key.dpapi` 如存在，请保留到新版发布并验证成功后再决定如何处理。
+
+**首次换钥**  已发布的 0.8.1 等旧版内置旧公钥，会拒绝新私钥签发的清单。请为首次公开使用新公钥的版本升版并重新构建。退出托盘中的旧实例，手动用新版 EXE 替换一次，后续使用同一新密钥签发的更高版本即可自动更新。核对公钥后再生成清单，避免选到换钥前构建的同版本 EXE。
 
 ```powershell
+npm run release:key
 npm run release:prepare -- --notes "本次发布的用户可见变化"
 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib prepared_release_matches -- --ignored
 Get-FileHash -Algorithm SHA256 .\release-manifests\github\agent-launcher.exe
@@ -46,7 +51,7 @@ Get-FileHash -Algorithm SHA256 .\release-manifests\github\agent-launcher.exe
 1. 先核对待发布提交和版本，将源码分支合并到主分支。以该主分支提交创建与程序版本一致的标签，例如 `v0.8.1`。不要让标签指向旧的主分支提交。
 2. 在 [GitHub Releases](https://github.com/adolfsu/Agent-Launcher/releases) 准备草稿，使用更新记录填写说明。只上传 `release-manifests/github/` 内的 EXE 和清单，文件名保持不变。GitHub 会根据标签生成源码包。
 3. 在 [CNB Releases](https://cnb.cool/adolfsu/Agent-Launcher/-/releases) 使用同一版本标签和 `release-manifests/cnb/` 下的两份附件。确认 EXE 可以按标签下载后，再将包含清单的版本设为最新正式版。已发布版本请勿替换为不同构建。
-4. 分别检查 [GitHub 清单](https://github.com/adolfsu/Agent-Launcher/releases/latest/download/latest.json) 和 [CNB 清单](https://cnb.cool/adolfsu/Agent-Launcher/-/releases/latest/download/latest.json) 的版本及下载文件哈希。最后在上一正式版的「设置 → 版本与更新」中验证升级。
+4. 分别检查 [GitHub 清单](https://github.com/adolfsu/Agent-Launcher/releases/latest/download/latest.json) 和 [CNB 清单](https://cnb.cool/adolfsu/Agent-Launcher/-/releases/latest/download/latest.json) 的版本及下载文件哈希。首次换钥时手动安装并检查清单能否通过验证。后续在使用同一公钥的上一正式版中打开「设置 → 版本与更新」验证升级。
 
 **只在 GitHub 发布时**，用户可以手动下载。客户端优先读取 CNB，遇到网络错误或缺少清单时回退到 GitHub。若 CNB 仍返回有效的旧清单，客户端可能看不到 GitHub 的新版本。签名或文件校验不通过会停止更新。
 

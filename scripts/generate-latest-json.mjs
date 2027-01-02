@@ -3,8 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, unlinkSync, rmdirS
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { spawnSync } from 'node:child_process';
-import { root, signingKey } from './release-key.mjs';
+import { root, runPowerShell, signingKey } from './release-key.mjs';
 
 const { values } = parseArgs({ options: { exe: { type: 'string' }, notes: { type: 'string' }, out: { type: 'string' } } });
 const source = resolve(values.exe ?? join(root, 'src-tauri/target/release/agent-launcher.exe'));
@@ -28,9 +27,9 @@ const staging = mkdtempSync(join(tmpdir(), 'agent-launcher-release-'));
 const snapshot = join(staging, 'agent-launcher.exe');
 try {
   writeFileSync(snapshot, bytes, { flag: 'wx' });
-  const info = spawnSync(join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command',
-    '$info=(Get-Item -LiteralPath $env:AGENT_RELEASE_EXE).VersionInfo; [Console]::Out.Write(($info | Select-Object ProductName,ProductVersion | ConvertTo-Json -Compress))'],
-    { env: { ...process.env, AGENT_RELEASE_EXE: snapshot }, windowsHide: true, encoding: 'utf8' });
+  const info = runPowerShell(
+    '$info=(Get-Item -LiteralPath $env:AGENT_RELEASE_EXE).VersionInfo; [Console]::Out.Write(($info | Select-Object ProductName,ProductVersion | ConvertTo-Json -Compress))',
+    { env: { ...process.env, AGENT_RELEASE_EXE: snapshot } });
   const resource = info.status === 0 ? JSON.parse(info.stdout) : null;
   if (resource?.ProductName !== 'Agent Launcher' || resource.ProductVersion !== version) throw Error('EXE 的产品名称或版本不匹配，请先重新构建。');
   const payload = JSON.stringify({ product: 'com.local.agent-launcher', platform: 'windows-x86_64', version,
