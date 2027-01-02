@@ -74,15 +74,29 @@ export function GroupDialog({
   item?: SoftwareItem;
   groups: SoftwareGroup[];
   onClose: () => void;
-  onSave: (name: string) => void;
-  onDelete: () => void;
+  onSave: (name: string) => Promise<void>;
+  onDelete: () => Promise<void>;
 }) {
   const [name, setName] = useState(group?.name ?? '');
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+  async function submit(action: () => Promise<void>) {
+    if (saving) return;
+    setSaving(true);
+    try {
+      await action();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSaving(false);
+    }
+  }
   const [removing, setRemoving] = useState(false);
   const trimmed = name.trim();
   const duplicate = groups.some((g) => g.id !== group?.id && g.name.toLowerCase() === trimmed.toLowerCase());
   return (
-    <SoftwareDialog title={removing ? '删除分组' : group ? '重命名分组' : '新建分组'} onClose={onClose}>
+    <SoftwareDialog title={removing ? '删除分组' : group ? '重命名分组' : '新建分组'} onClose={onClose} busy={saving}>
+      {error && <p role="alert">{error}</p>}
       {removing ? (
         <>
           <p className="break-all text-[var(--text-muted)]">
@@ -90,7 +104,7 @@ export function GroupDialog({
           </p>
           <div className="software-actions justify-end">
             <button onClick={onClose}>取消</button>
-            <button className="danger" onClick={onDelete}>
+            <button className="danger" disabled={saving} onClick={() => void submit(onDelete)}>
               确认删除
             </button>
           </div>
@@ -100,7 +114,7 @@ export function GroupDialog({
           className="space-y-3"
           onSubmit={(event) => {
             event.preventDefault();
-            if (trimmed && !duplicate) onSave(trimmed);
+            if (trimmed && !duplicate) void submit(() => onSave(trimmed));
           }}
         >
           {item && <p className="truncate">将“{item.name}”移入新分组</p>}
@@ -128,7 +142,7 @@ export function GroupDialog({
             <button type="button" onClick={onClose}>
               取消
             </button>
-            <button type="submit" className="primary" disabled={!trimmed || duplicate}>
+            <button type="submit" className="primary" disabled={saving || !trimmed || duplicate}>
               {group ? '保存' : '创建'}
             </button>
           </div>
@@ -300,12 +314,14 @@ export function SoftwareMenu({
 
 export function RepairDialog({
   item,
+  retrySave,
   onClose,
   onApply,
 }: {
   item: SoftwareItem;
   onClose: () => void;
   onApply: (path: string | null, launch: boolean) => Promise<void>;
+  retrySave: boolean;
 }) {
   const [candidate, setCandidate] = useState('');
   const [saving, setSaving] = useState(false);
@@ -322,13 +338,13 @@ export function RepairDialog({
     }
   }
   return (
-    <SoftwareDialog title={`${item.name} · 确认改址`} onClose={onClose} wide>
+    <SoftwareDialog title={`${item.name} · 确认改址`} onClose={onClose} wide busy={saving}>
       <div className="space-y-1 break-all">
         <span className="text-[var(--text-muted)]">原路径 · {item.source}</span>
         <p>{item.path}</p>
         <p>启动参数将保留 {item.args || '（空）'}</p>
       </div>
-      {item.candidatePaths.length > 0 && (
+      {!retrySave && item.candidatePaths.length > 0 && (
         <label className="block space-y-1 break-all">
           <span>本机候选</span>
           <select value={candidate} className="block w-full" onChange={(e) => setCandidate(e.target.value)}>
@@ -346,7 +362,7 @@ export function RepairDialog({
         </p>
       )}
       <fieldset className="software-actions justify-end" disabled={saving}>
-        {item.candidatePaths.length > 0 && (
+        {!retrySave && item.candidatePaths.length > 0 && (
           <>
             <button disabled={!candidate} onClick={() => void apply(candidate, false)}>
               仅改址
@@ -356,8 +372,12 @@ export function RepairDialog({
             </button>
           </>
         )}
-        <button onClick={() => void apply(null, false)}>手选程序</button>
-        <button onClick={() => void apply(null, true)}>手选并打开</button>
+        {!retrySave && <button onClick={() => void apply(null, false)}>手选程序</button>}
+        {retrySave ? (
+          <button onClick={() => void apply(null, false)}>重试保存分组</button>
+        ) : (
+          <button onClick={() => void apply(null, true)}>手选并打开</button>
+        )}
         <button onClick={onClose}>取消</button>
       </fieldset>
     </SoftwareDialog>

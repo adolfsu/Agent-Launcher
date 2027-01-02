@@ -24,7 +24,7 @@ interface Props extends WorkspaceState {
 type Popup =
   | { type: 'group'; group?: SoftwareGroup; item?: SoftwareItem }
   | { type: 'menu'; item: SoftwareItem; anchor: { x: number; y: number } }
-  | { type: 'repair'; item: SoftwareItem }
+  | { type: 'repair'; item: SoftwareItem; relocated?: string }
   | { type: 'edit' | 'remove'; item: SoftwareItem }
   | { type: 'options' | 'clear' };
 
@@ -105,13 +105,19 @@ export function WorkspaceView({
   }
   async function apply(item: SoftwareItem, path: string | null, launch: boolean) {
     if (!item.isAgent) {
-      const id = await invoke<string | null>('add_software', {
+      const id = (popup?.type === 'repair' && popup.relocated) || await invoke<string | null>('add_software', {
         folder: false,
         replace: item.id,
         candidate: path,
       });
       if (!id) return;
-      change((prev) => relocatePreferences(prev, keyOf(item), id));
+      try {
+        await change((prev) => relocatePreferences(prev, keyOf(item), id));
+      } catch (error) {
+        setPopup({ type: 'repair', item, relocated: id });
+        await load();
+        throw new Error('路径已修改，重试可重新保存分组。' + String(error));
+      }
       close();
       if (launch) void invoke('open_software', { id }).catch((e) => onNotice(String(e), true));
       await load();
@@ -123,10 +129,14 @@ export function WorkspaceView({
     const next = cfg.agents.find((a) => a.id === item.agentId);
     if (launch && next) onStart(next);
   }
-  function move(id: string, groupId: string) {
+  async function move(id: string, groupId: string) {
     if (!entries.some((i) => keyOf(i) === id) || (prefs.groupByItem[id] ?? '') === groupId) return;
     const group = prefs.groups.find((g) => g.id === groupId);
-    change({ groupByItem: withAssignment(prefs.groupByItem, id, groupId) });
+    try {
+      await change((prev) => ({ groupByItem: withAssignment(prev.groupByItem, id, groupId) }));
+    } catch {
+      return;
+    }
     onNotice(group ? `已移入“${group.name}”` : '已移到未分组');
   }
   const groupName = prefs.groups.find((g) => g.id === view)?.name;
@@ -283,13 +293,13 @@ export function WorkspaceView({
           item={popup.item}
           groups={prefs.groups}
           onClose={close}
-          onSave={(name) => {
+          onSave={async (name) => {
             const { group, item } = popup;
             if (group) {
-              change({ groups: prefs.groups.map((g) => (g.id === group.id ? { ...g, name } : g)) });
+              await change({ groups: prefs.groups.map((g) => (g.id === group.id ? { ...g, name } : g)) });
             } else {
               const id = crypto.randomUUID();
-              change({
+              await change({
                 groups: [...prefs.groups, { id, name }],
                 groupByItem: item ? withAssignment(prefs.groupByItem, keyOf(item), id) : prefs.groupByItem,
               });
@@ -297,9 +307,9 @@ export function WorkspaceView({
             }
             close();
           }}
-          onDelete={() => {
+          onDelete={async () => {
             if (!popup.group) return;
-            change(removeGroup(prefs, popup.group.id));
+            await change(removeGroup(prefs, popup.group.id));
             if (view === popup.group.id) showAll();
             close();
           }}
@@ -307,6 +317,7 @@ export function WorkspaceView({
       )}
       {popup?.type === 'repair' && (
         <RepairDialog
+          retrySave={!!popup.relocated}
           item={popup.item}
           onClose={close}
           onApply={(path, launch) => apply(popup.item, path, launch)}
@@ -332,7 +343,7 @@ export function WorkspaceView({
               .map((i) => i.name) ?? []
           }
           onDone={async (listOnly) => {
-            if (listOnly) change((prev) => ({ hidden: [...new Set([...prev.hidden, keyOf(popup.item)])] }));
+            if (listOnly) await change((prev) => ({ hidden: [...new Set([...prev.hidden, keyOf(popup.item)])] }));
             else await load(true);
           }}
         />
@@ -344,8 +355,13 @@ export function WorkspaceView({
             <button onClick={close}>取消</button>
             <button
               className="danger"
-              onClick={() => {
-                change({ hidden: [], merged: {}, split: [], renamed: {}, categories: {}, groupByItem: {} });
+              onClick={async () => {
+                try {
+                  await change({ hidden: [], merged: {}, split: [], renamed: {}, categories: {}, groupByItem: {} });
+                } catch {
+                  close();
+                  return;
+                }
                 showAll();
                 close();
               }}
@@ -373,9 +389,13 @@ export function WorkspaceView({
           <p className="text-[var(--text-muted)]">控制开始菜单增量补查和已开启的自动更新检查。</p>
           <div className="software-actions">
             <button
-              onClick={() => {
+              onClick={async () => {
                 close();
-                change({ auto: true });
+                try {
+                  await change({ auto: true });
+                } catch {
+                  return;
+                }
                 showAll();
                 void load(true);
               }}

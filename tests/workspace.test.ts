@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createPreferenceWriter } from '../src/utils/preferenceWriter.ts';
 import type { Preferences, SoftwareItem } from '../src/types/workspace.ts';
 import {
   gridWindow,
@@ -50,6 +51,28 @@ const prefs: Preferences = {
 };
 const ids = (view: string, p = prefs, query = '') =>
   softwareView(catalog, p, view, query).results.map((i) => i.id);
+
+test('failed saves reject before success, report the error and let later writes recover', async () => {
+  const gate = Promise.withResolvers<void>();
+  const errors: string[] = [];
+  const shown: Preferences[] = [];
+  let calls = 0;
+  const change = createPreferenceWriter(prefs, async () => {
+    if (++calls === 1) await gate.promise;
+  }, (ui) => shown.push(ui), (message) => errors.push(message));
+  let success = false;
+  const hide = change({ hidden: ['editor'] }).then(() => { success = true; });
+  const retry = change((prev) => ({ background: !prev.background }));
+  await Promise.resolve();
+  assert.equal(calls, 1);
+  assert.equal(success, false);
+  gate.reject('只读');
+  await assert.rejects(hide, /设置保存失败.*只读/);
+  await retry;
+  assert.equal(success, false);
+  assert.equal(errors.length, 1);
+  assert.deepEqual(shown, [{ ...prefs, background: false }]);
+});
 
 test('custom groups coexist with automatic categories, Agent and hidden filters', () => {
   assert.deepEqual(ids('g1'), ['editor', 'agent-1']);

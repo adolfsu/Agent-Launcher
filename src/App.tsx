@@ -1326,7 +1326,7 @@ export function App() {
                 a.executable_path.toLowerCase() === target.path.toLowerCase() && a.args === target.args,
               );
               if (imported) {
-                workspace.change((prev) => ({
+                await workspace.change((prev) => ({
                   groupByItem: { ...prev.groupByItem, ['agent-' + imported.id]: prev.groupByItem[target.id] },
                 }));
               }

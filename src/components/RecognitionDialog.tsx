@@ -18,6 +18,7 @@ export function RecognitionDialog({
   const id = keyOf(item);
   const [name, setName] = useState(prefs.renamed?.[id] ?? '');
   const [other, setOther] = useState('');
+  const [error, setError] = useState('');
   const candidates = entries
     .filter((m) => keyOf(m) !== id && !prefs.hidden.includes(keyOf(m)))
     .sort(
@@ -53,16 +54,21 @@ export function RecognitionDialog({
           ? candidates.find((c) => keyOf(c) === other)?.path
           : '合并后保留各自的打开方式，右键可再次拆分。'}
       </p>
+      {error && <p role="alert">{error}</p>}
       <div className="software-actions justify-end">
         <button onClick={onClose}>取消</button>
         <button
           className="primary"
-          onClick={() => {
+          onClick={async () => {
             const children = candidates.find((c) => keyOf(c) === other)?.modes?.map(keyOf) ?? [];
             const merged = { ...prefs.merged };
             for (const child of children) merged[child] = id;
-            change({ renamed: withAssignment(prefs.renamed ?? {}, id, name.trim()), merged });
-            onClose();
+            try {
+              await change({ renamed: withAssignment(prefs.renamed ?? {}, id, name.trim()), merged });
+              onClose();
+            } catch (e) {
+              setError(String(e));
+            }
           }}
         >
           保存
