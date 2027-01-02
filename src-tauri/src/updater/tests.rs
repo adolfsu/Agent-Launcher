@@ -28,7 +28,9 @@ fn prepared_release_matches_the_embedded_key_and_both_executables() {
             + 24
             + u16::from_le_bytes(bytes[offset + 20..offset + 22].try_into().unwrap()) as usize;
         let key = bytes[headers..]
-            .chunks_exact(40)
+            .as_chunks::<40>()
+            .0
+            .iter()
             .take(sections)
             .find(|s| &s[..8] == b".alkey\0\0")
             .unwrap();

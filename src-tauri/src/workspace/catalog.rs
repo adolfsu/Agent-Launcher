@@ -631,7 +631,7 @@ mod tests {
         fs::write(&first, "one").unwrap();
         point(&first);
         refresh_links().unwrap();
-        assert_eq!(paths(), [first.clone()]);
+        assert_eq!(paths(), std::slice::from_ref(&first));
         point(&second);
         refresh_links().unwrap();
         let retained = paths();
