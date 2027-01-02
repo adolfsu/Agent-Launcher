@@ -1,4 +1,26 @@
 use super::*;
+
+#[test]
+fn external_data_including_exact_names_requires_review_and_revalidation() {
+    let temp = tempfile::tempdir().unwrap();
+    let install = temp.path().join("Sample.old");
+    let data = temp.path().join("Sample");
+    let cache = temp.path().join("Sample-cache");
+    for dir in [&data, &cache, &install] {
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join("prefs"), "saved").unwrap();
+    }
+    let candidates = data_candidates("sample", &display(&install), [temp.path().to_owned()]);
+    assert_eq!(candidates.len(), 2);
+    let exact = candidates.iter().find(|c| c.exact).unwrap();
+    assert_eq!(exact.path, display(&data));
+    assert_eq!((exact.info.files, exact.info.bytes), (1, 5));
+    assert!(unchanged(exact));
+    fs::write(data.join("new document"), "personal").unwrap();
+    assert!(!unchanged(exact));
+    assert!(candidates.iter().any(|c| c.path == display(&cache)));
+}
+
 #[test]
 #[ignore = "只读检查本机卸载匹配，不调用任何卸载程序"]
 fn check_plans_local() {
@@ -193,15 +215,20 @@ class DisposableApp {
             } else {
                 forget_removed(&item.path).unwrap();
                 assert!(find(&item.id).is_err());
-                assert!(!dir.exists() && !config.exists() && gone(link) && similar.exists());
-                assert_eq!(result.review.len(), 2);
+                assert!(!dir.exists() && config.exists() && gone(link) && similar.exists());
+                assert_eq!(result.review.len(), 3);
+                let selected = result
+                    .review
+                    .iter()
+                    .position(|s| s.starts_with(&format!("{} （", display(&config))))
+                    .unwrap();
                 assert!(result.locked.is_empty());
                 assert_eq!(
-                    tauri::async_runtime::block_on(review_removal(result.token, vec![1])).unwrap(),
-                    1
+                    tauri::async_runtime::block_on(review_removal(result.token, vec![selected, 2]))
+                        .unwrap(),
+                    2
                 );
-                assert!(similar.exists());
-                println!("reviewed only the verified test settings key");
+                assert!(!config.exists() && similar.exists());
                 assert!(inventory().unwrap().iter().all(|r| r.name != name));
                 let export = fs::read_dir(&result.backup)
                     .unwrap()

@@ -64,6 +64,7 @@ export function RemovalDialog({
     try {
       const result = await invoke<Outcome>('run_removal', { token: plan.token, mode, progress: updates });
       await onDone(result.listOnly);
+      setChecked([]);
       setDone(result);
     } catch (e) {
       setError(String(e));
@@ -143,8 +144,8 @@ export function RemovalDialog({
             </p>
           ))}
           {!!done.review.length && (
-            <details className="space-y-2">
-              <summary>还有 {done.review.length} 处疑似残留，未自动清理</summary>
+            <details open className="space-y-2">
+              <summary>复核 {done.review.length} 处残留，仅清理勾选项</summary>
               {done.review.map((p, i) => (
                 <label key={p} className="flex gap-2 break-all">
                   <input
@@ -161,7 +162,7 @@ export function RemovalDialog({
               ))}
               <div className="software-actions">
                 <button className="danger" disabled={!checked.length} onClick={() => void review()}>
-                  备份并清理所选项
+                  回收所选目录，备份并清理所选登记
                 </button>
               </div>
             </details>
@@ -215,7 +216,7 @@ export function RemovalDialog({
         <>
           <p>
             {force
-              ? '官方卸载程序已损坏，将直接清理。专属安装文件和配置将移入回收站，可能包含你的数据。'
+              ? '官方卸载程序已损坏，将直接清理。专属安装目录将移入回收站，目录外的数据需逐项勾选。'
               : '官方卸载程序缺失或已损坏，建议先在系统设置中检查。'}
           </p>
           <p className="select-text break-all">{plan.dir}</p>
@@ -258,7 +259,7 @@ export function RemovalDialog({
               </b>
               {portable
                 ? '将整个文件夹移入回收站，包含其中的数据。'
-                : '官方卸载后，自动清理确认归属的配置、缓存和残留。'}
+                : '官方卸载后清理确认归属的安装残留，目录外的数据需逐项勾选。'}
             </button>
           </div>
           {!portable && (

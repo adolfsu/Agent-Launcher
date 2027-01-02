@@ -270,21 +270,33 @@ fn dedicated(dir: &str, main: &str, name: &str) -> bool {
     folder.chars().count() >= 2 && (folder == exe || folder == name_id(name))
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub(super) struct TreeInfo {
+    pub files: usize,
+    pub bytes: u64,
+    pub newest: u64,
+}
+
 pub(super) fn sole_tree(dir: &str, allowed: &[&str]) -> bool {
+    inspect_tree(dir, allowed).is_some()
+}
+
+pub(super) fn inspect_tree(dir: &str, allowed: &[&str]) -> Option<TreeInfo> {
+    let mut info = TreeInfo::default();
     if protected(dir) {
-        return false;
+        return None;
     }
     let mut todo = vec![PathBuf::from(dir)];
     let mut budget = 12000;
     while let Some(d) = todo.pop() {
         let Ok(entries) = fs::read_dir(d) else {
-            return false;
+            return None;
         };
         for entry in entries {
-            let Ok(e) = entry else { return false };
-            let Ok(m) = e.metadata() else { return false };
+            let Ok(e) = entry else { return None };
+            let Ok(m) = e.metadata() else { return None };
             if budget == 0 || unsafe_entry(&m) {
-                return false;
+                return None;
             }
             budget -= 1;
             let path = e.path();
@@ -297,7 +309,7 @@ pub(super) fn sole_tree(dir: &str, allowed: &[&str]) -> bool {
                         "common files" | "driverstore" | "windows" | "shared"
                     )
                 {
-                    return false;
+                    return None;
                 }
                 todo.push(path)
             } else if extension(&path) == "sys"
@@ -306,11 +318,16 @@ pub(super) fn sole_tree(dir: &str, allowed: &[&str]) -> bool {
                         .iter()
                         .any(|v| v.eq_ignore_ascii_case(&display(&path))))
             {
-                return false;
+                return None;
             }
+            if !m.is_dir() {
+                info.files += 1;
+                info.bytes = info.bytes.checked_add(m.len())?;
+            }
+            info.newest = info.newest.max(m.last_write_time());
         }
     }
-    true
+    Some(info)
 }
 
 pub(super) fn resolve(

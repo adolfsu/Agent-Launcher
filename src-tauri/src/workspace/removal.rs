@@ -87,6 +87,7 @@ struct Review {
     at: Instant,
     plan: Plan,
     candidates: Vec<Candidate>,
+    locked: Vec<usize>,
     settings: Vec<Value>,
     backup: String,
     prefix: String,
@@ -188,10 +189,11 @@ pub struct Outcome {
 struct Candidate {
     path: String,
     created: u64,
-    auto: bool,
+    exact: bool,
+    info: TreeInfo,
 }
 fn candidate_dirs(plan: &Plan) -> Vec<Candidate> {
-    let mut paths = vec![];
+    let paths = vec![];
     if !plan.private_data || identify::runtime(&plan.name.to_lowercase()) {
         return paths;
     }
@@ -203,37 +205,50 @@ fn candidate_dirs(plan: &Plan) -> Vec<Candidate> {
     {
         return paths;
     }
-    for var in ["APPDATA", "LOCALAPPDATA", "ProgramData"] {
-        let Some(base) = std::env::var_os(var).map(PathBuf::from) else {
-            continue;
-        };
+    let bases = ["APPDATA", "LOCALAPPDATA", "ProgramData"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from);
+    data_candidates(product, &plan.dir, bases)
+}
+
+fn data_candidates(
+    product: &str,
+    install: &str,
+    bases: impl IntoIterator<Item = PathBuf>,
+) -> Vec<Candidate> {
+    let mut paths = vec![];
+    let product = product.to_lowercase();
+    for base in bases {
         let Ok(children) = fs::read_dir(base) else {
             continue;
         };
-        for e in children.flatten().take(1500) {
+        for e in children.flatten() {
             let path = display(&e.path());
             let name = e.file_name().to_string_lossy().to_lowercase();
-            let product = product.to_lowercase();
-            let auto = name == product;
-            if !auto
+            let exact = name == product;
+            if !exact
                 && ![".old", "-cache", " cache", "-old", ".bak"]
                     .iter()
                     .any(|suffix| name == format!("{product}{suffix}"))
             {
                 continue;
             }
-            if path.eq_ignore_ascii_case(&plan.dir)
-                || inside(&path, &plan.dir)
-                || inside(&plan.dir, &path)
-                || !sole_tree(&path, &[])
+            if path.eq_ignore_ascii_case(install)
+                || inside(&path, install)
+                || inside(install, &path)
+                || paths
+                    .iter()
+                    .any(|c: &Candidate| c.path.eq_ignore_ascii_case(&path))
             {
                 continue;
             }
-            if let Some((created, _)) = stamp(&path) {
+            if let (Some((created, _)), Some(info)) = (stamp(&path), inspect_tree(&path, &[])) {
                 paths.push(Candidate {
                     path,
                     created,
-                    auto,
+                    exact,
+                    info,
                 });
             }
         }
@@ -241,7 +256,8 @@ fn candidate_dirs(plan: &Plan) -> Vec<Candidate> {
     paths
 }
 fn unchanged(c: &Candidate) -> bool {
-    stamp(&c.path).is_some_and(|(created, _)| created == c.created) && sole_tree(&c.path, &[])
+    stamp(&c.path).is_some_and(|(created, _)| created == c.created)
+        && inspect_tree(&c.path, &[]).as_ref() == Some(&c.info)
 }
 fn running(plan: &Plan) -> bool {
     let mut sys = sysinfo::System::new();
@@ -437,23 +453,11 @@ fn clean(
                     || r.name.eq_ignore_ascii_case(&a.name)
             })
     });
-    let mut review = vec![];
-    if !others {
-        for c in candidates {
-            if !unchanged(c) || current.iter().any(|r| overlaps(r, &c.path)) {
-                continue;
-            }
-            if !c.auto {
-                review.push(c.clone());
-                continue;
-            }
-            if recycle(&c.path).is_ok() {
-                result.cleaned += 1
-            } else {
-                result.warnings.push("有数据目录无法回收，已保留".into())
-            }
-        }
-    }
+    let review: Vec<_> = candidates
+        .iter()
+        .filter(|c| !gone(&c.path))
+        .cloned()
+        .collect();
     let mut settings = vec![];
     if !others && plan.private_data {
         for original in related["settings"].as_array().into_iter().flatten() {
@@ -467,7 +471,20 @@ fn clean(
     }
     if !review.is_empty() || !settings.is_empty() {
         result.token = uuid::Uuid::new_v4().to_string();
-        result.review = review.iter().map(|c| c.path.clone()).collect();
+        for c in &review {
+            if others || !unchanged(c) || current.iter().any(|r| overlaps(r, &c.path)) {
+                result.locked.push(result.review.len());
+            }
+            let reason = if c.exact {
+                "与产品同名"
+            } else {
+                "名称相近"
+            };
+            result.review.push(format!(
+                "{} （{reason}，{} 个文件，{} 字节）",
+                c.path, c.info.files, c.info.bytes
+            ));
+        }
         for row in &settings {
             if row["verified"] != true {
                 result.locked.push(result.review.len());
@@ -481,6 +498,7 @@ fn clean(
             at: Instant::now(),
             plan: plan.clone(),
             candidates: review,
+            locked: result.locked.clone(),
             settings,
             backup: result.backup.clone(),
             prefix: prefix.into(),
@@ -618,7 +636,7 @@ pub async fn review_removal(token: String, indices: Vec<usize>) -> Result<usize,
         let mut count = 0;
         for (index, c) in review.candidates.iter().enumerate() {
             if indices.contains(&index)
-                && !c.auto
+                && !review.locked.contains(&index)
                 && unchanged(c)
                 && !current.iter().any(|r| {
                     overlaps(r, &c.path)
