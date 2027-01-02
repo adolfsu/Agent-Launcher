@@ -1,9 +1,10 @@
 import { invoke } from '@tauri-apps/api/core';
 import { FolderSearch, LayoutGrid, Plus, ScanSearch, Search, X } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { WorkspaceState } from '../hooks/useWorkspace';
 import type { AgentEntry, LauncherConfig } from '../types/agent';
 import type { SoftwareCatalog, SoftwareGroup, SoftwareItem } from '../types/workspace';
+import { createCatalogLoader } from '../utils/catalogLoader';
 import { keyOf, relocatePreferences, removeGroup, softwareView, withAssignment } from '../utils/workspace';
 import { GroupDialog, RepairDialog, SoftwareDialog, SoftwareMenu } from './SoftwareDialogs';
 import { RemovalDialog } from './RemovalDialog';
@@ -28,6 +29,8 @@ type Popup =
   | { type: 'edit' | 'remove'; item: SoftwareItem }
   | { type: 'options' | 'clear' };
 
+const loadCatalog = createCatalogLoader((options) => invoke<SoftwareCatalog>('get_software_catalog', options));
+
 export function WorkspaceView({
   searchRef,
   agents,
@@ -44,23 +47,8 @@ export function WorkspaceView({
   const [view, setView] = useState('all');
   const [loading, setLoading] = useState(true);
   const [popup, setPopup] = useState<Popup>();
-  const sequence = useRef(0);
   const load = useCallback(
-    async (scan = false) => {
-      const request = ++sequence.current;
-      setLoading(true);
-      try {
-        const next = await invoke<SoftwareCatalog>('get_software_catalog', {
-          scan,
-          incremental: prefs.background,
-        });
-        if (request === sequence.current) setCatalog(next);
-      } catch (e) {
-        onNotice(String(e), true);
-      } finally {
-        if (request === sequence.current) setLoading(false);
-      }
-    },
+    (scan = false) => loadCatalog({ scan, incremental: prefs.background }, setCatalog, setLoading, onNotice),
     [onNotice, prefs.background],
   );
 

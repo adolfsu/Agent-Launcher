@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createPreferenceWriter } from '../src/utils/preferenceWriter.ts';
-import type { Preferences, SoftwareItem } from '../src/types/workspace.ts';
+import { createCatalogLoader } from '../src/utils/catalogLoader.ts';
+import type { Preferences, SoftwareCatalog, SoftwareItem } from '../src/types/workspace.ts';
 import {
   gridWindow,
   memorySummary,
@@ -51,6 +52,54 @@ const prefs: Preferences = {
 };
 const ids = (view: string, p = prefs, query = '') =>
   softwareView(catalog, p, view, query).results.map((i) => i.id);
+
+test('a settings change during a full scan reads the committed catalog with the latest options', async () => {
+  const gate = Promise.withResolvers<void>();
+  let saved: SoftwareCatalog = { items: [], merged: 0, filtered: 0, warnings: [], scannedAt: 0 };
+  const requests: boolean[] = [];
+  const load = createCatalogLoader(async ({ scan, incremental }) => {
+    if (scan) {
+      await gate.promise;
+      saved = { ...saved, items: [software('new')], scannedAt: 1 };
+      return { ...saved, warnings: ['部分目录不可读'] };
+    } else {
+      requests.push(incremental);
+    }
+    return saved;
+  });
+  const shown: SoftwareCatalog[] = [];
+  const loading: boolean[] = [];
+  const refresh = (scan: boolean, incremental: boolean) => load(
+    { scan, incremental }, (value) => shown.push(value), (value) => loading.push(value), assert.fail,
+  );
+  const full = refresh(true, true);
+  const earlier = refresh(false, true);
+  const update = refresh(false, false);
+  await Promise.resolve();
+  assert.deepEqual(requests, []);
+  gate.resolve();
+  await Promise.all([full, earlier, update]);
+  assert.deepEqual(shown.map((value) => value.scannedAt), [1]);
+  assert.deepEqual(shown[0].warnings, ['部分目录不可读']);
+  assert.deepEqual(requests, [false]);
+  assert.deepEqual(loading, [true, true, true, false]);
+});
+
+test('a failed scan reports once and releases the pending catalog read', async () => {
+  const gate = Promise.withResolvers<SoftwareCatalog>();
+  const existing: SoftwareCatalog = { items: [], merged: 0, filtered: 0, warnings: [], scannedAt: 2 };
+  const load = createCatalogLoader(async ({ scan }) => scan ? gate.promise : existing);
+  const shown: SoftwareCatalog[] = [];
+  const errors: string[] = [];
+  const refresh = (scan: boolean) => load(
+    { scan, incremental: false }, (value) => shown.push(value), () => {}, (message) => errors.push(message),
+  );
+  const requests = Promise.all([refresh(true), refresh(false)]);
+  gate.reject('扫描中断');
+  await requests;
+  assert.deepEqual(shown, [existing]);
+  assert.deepEqual(errors, ['扫描中断']);
+});
 
 test('failed saves reject before success, report the error and let later writes recover', async () => {
   const gate = Promise.withResolvers<void>();
