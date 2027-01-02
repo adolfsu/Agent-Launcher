@@ -12,7 +12,15 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tempfile::NamedTempFile;
 use tokio::sync::Mutex;
 
-const KEY: &str = include_str!("../update-public-key.hex");
+// The packager reads this same section from the final PE before signing.
+#[used]
+#[link_section = ".alkey"]
+static KEY_BYTES: [u8; include_bytes!("../update-public-key.hex").len()] =
+    *include_bytes!("../update-public-key.hex");
+
+fn embedded_key() -> &'static str {
+    std::str::from_utf8(&KEY_BYTES).unwrap_or_default()
+}
 const MAX_ASSET: u64 = 256 * 1024 * 1024;
 const MAX_MANIFEST: usize = 64 * 1024;
 const PRODUCT: &str = "com.local.agent-launcher";
@@ -200,7 +208,7 @@ pub async fn check_for_update(
         &app.package_info().version,
         &mut pending,
         Source::manifest,
-        KEY,
+        embedded_key(),
     )
     .await
 }

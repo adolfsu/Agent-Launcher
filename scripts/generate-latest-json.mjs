@@ -1,8 +1,9 @@
-import { createHash, sign, verify, createPublicKey } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, unlinkSync, rmdirSync, openSync, closeSync, renameSync, existsSync } from 'node:fs';
+import { createHash, sign } from 'node:crypto';
+import { mkdtempSync, readFileSync, writeFileSync, unlinkSync, rmdirSync, existsSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
+import { checkEmbeddedKey, publishBatch } from './release-batch.mjs';
 import { root, runPowerShell, signingKey } from './release-key.mjs';
 
 const { values } = parseArgs({ options: { exe: { type: 'string' }, notes: { type: 'string' }, out: { type: 'string' } } });
@@ -23,6 +24,8 @@ for (const dir of [homedir(), resolve(root)]) {
     }
   }
 }
+const expected = readFileSync(join(root, 'src-tauri/update-public-key.hex'), 'utf8').trim();
+checkEmbeddedKey(bytes, expected);
 const staging = mkdtempSync(join(tmpdir(), 'agent-launcher-release-'));
 const snapshot = join(staging, 'agent-launcher.exe');
 try {
@@ -37,35 +40,11 @@ try {
     notes: values.notes ?? '', pub_date: new Date().toISOString() });
   const key = signingKey();
   const signature = sign(null, Buffer.from(payload), key);
-  if (!verify(null, Buffer.from(payload), createPublicKey(key), signature)) throw Error('签名自检失败。');
   const manifest = JSON.stringify({ schema: 1, payload, signature: signature.toString('hex') }, null, 2) + '\n';
   if (Buffer.byteLength(manifest) > 64 * 1024) throw Error('更新说明过长，请缩短后再签名。');
-  mkdirSync(out, { recursive: true });
-  const lock = join(out, '.release.lock');
-  const handle = openSync(lock, 'wx');
-  try {
-    const expected = JSON.parse(payload).sha256;
-    for (const name of ['cnb', 'github']) {
-      const dir = join(out, name);
-      mkdirSync(dir, { recursive: true });
-      const exe = join(dir, 'agent-launcher.exe');
-      const manifestPath = join(dir, 'latest.json');
-      try {
-        writeFileSync(exe + '.tmp', bytes);
-        if (createHash('sha256').update(readFileSync(exe + '.tmp')).digest('hex') !== expected) throw Error(`${name} 发布文件校验失败`);
-        writeFileSync(manifestPath + '.tmp', manifest);
-        renameSync(exe + '.tmp', exe);
-        renameSync(manifestPath + '.tmp', manifestPath);
-      } finally {
-        for (const path of [exe + '.tmp', manifestPath + '.tmp']) if (existsSync(path)) unlinkSync(path);
-      }
-    }
-  } finally {
-    closeSync(handle);
-    unlinkSync(lock);
-  }
+  const ready = publishBatch(out, version, expected, bytes, manifest);
+  console.log('v' + version + ' 签名与验签完成。两个站点的附件位于 ' + ready);
 } finally {
   if (existsSync(snapshot)) unlinkSync(snapshot);
   rmdirSync(staging);
 }
-console.log('v' + version + ' 签名完成。两个发布目录：' + out);

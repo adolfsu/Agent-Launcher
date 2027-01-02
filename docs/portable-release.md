@@ -41,16 +41,17 @@ npm run release:build
 npm run release:key
 npm run release:prepare -- --notes "本次发布的用户可见变化"
 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib prepared_release_matches -- --ignored
-Get-FileHash -Algorithm SHA256 .\release-manifests\github\agent-launcher.exe
+$batch = (Get-Content -Raw .\release-manifests\current.json | ConvertFrom-Json).batch
+Get-FileHash -Algorithm SHA256 ".\release-manifests\$batch\github\agent-launcher.exe"
 ```
 
-如使用独立的 Cargo 输出目录，在打包命令的 `--notes` 前加 `--exe "实际路径\agent-launcher.exe"`。脚本核对架构、产品和版本，生成两份相同的发布附件。确认签名测试实际运行了 1 项并通过。发布目录已加入 Git 忽略清单，生成附件不会上传。
+如使用独立的 Cargo 输出目录，在打包命令的 `--notes` 前加 `--exe "实际路径\agent-launcher.exe"`。脚本核对架构、产品、版本和 EXE 的 .alkey 公钥段。两站附件在临时目录写齐，用仓库公钥逐站验签并检查大小和摘要，完成后原子替换 current.json。发布时读取一次该文件的 batch，两个站点都从这一个批次取件。中断后可以直接重跑。确认签名测试实际运行了 1 项并通过。发布目录已加入 Git 忽略清单，生成附件不会上传。
 
 ## 发布到 GitHub 和 CNB
 
 1. 先核对待发布提交和版本，将源码分支合并到主分支。以该主分支提交创建与程序版本一致的标签，例如 `v0.8.1`。不要让标签指向旧的主分支提交。
-2. 在 [GitHub Releases](https://github.com/adolfsu/Agent-Launcher/releases) 准备草稿，使用更新记录填写说明。只上传 `release-manifests/github/` 内的 EXE 和清单，文件名保持不变。GitHub 会根据标签生成源码包。
-3. 在 [CNB Releases](https://cnb.cool/adolfsu/Agent-Launcher/-/releases) 使用同一版本标签和 `release-manifests/cnb/` 下的两份附件。确认 EXE 可以按标签下载后，再将包含清单的版本设为最新正式版。已发布版本请勿替换为不同构建。
+2. 在 [GitHub Releases](https://github.com/adolfsu/Agent-Launcher/releases) 准备草稿，使用更新记录填写说明。只上传 `release-manifests/<batch>/github/` 内的 EXE 和清单，文件名保持不变。GitHub 会根据标签生成源码包。
+3. 在 [CNB Releases](https://cnb.cool/adolfsu/Agent-Launcher/-/releases) 使用同一版本标签和 `release-manifests/<batch>/cnb/` 下的两份附件。确认 EXE 可以按标签下载后，再将包含清单的版本设为最新正式版。已发布版本请勿替换为不同构建。
 4. 分别检查 [GitHub 清单](https://github.com/adolfsu/Agent-Launcher/releases/latest/download/latest.json) 和 [CNB 清单](https://cnb.cool/adolfsu/Agent-Launcher/-/releases/latest/download/latest.json) 的版本及下载文件哈希。首次换钥时手动安装并检查清单能否通过验证。后续在使用同一公钥的上一正式版中打开「设置 → 版本与更新」验证升级。
 
 **只在 GitHub 发布时**，用户可以手动下载。客户端优先读取 CNB，遇到网络错误或缺少清单时回退到 GitHub。若 CNB 仍返回有效的旧清单，客户端可能看不到 GitHub 的新版本。签名或文件校验不通过会停止更新。

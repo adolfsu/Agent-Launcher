@@ -6,15 +6,35 @@ use std::{io::Read, net::TcpListener, thread};
 #[ignore = "run after npm run release:prepare"]
 fn prepared_release_matches_the_embedded_key_and_both_executables() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../release-manifests");
+    let current: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("current.json")).unwrap()).unwrap();
+    let batch = current["batch"].as_str().unwrap();
+    assert!(batch.starts_with(&format!("v{}-", env!("CARGO_PKG_VERSION"))));
+    assert_eq!(Path::new(batch).components().count(), 1);
+    let dir = dir.join(batch);
     let primary = std::fs::read(dir.join("cnb/latest.json")).unwrap();
     assert_eq!(
         primary,
         std::fs::read(dir.join("github/latest.json")).unwrap()
     );
-    let release = verify_manifest(&primary, KEY).unwrap();
+    let release = verify_manifest(&primary, embedded_key()).unwrap();
     assert_eq!(release.version, env!("CARGO_PKG_VERSION"));
     for source in ["cnb", "github"] {
         let bytes = std::fs::read(dir.join(source).join(&release.filename)).unwrap();
+        let offset = u32::from_le_bytes(bytes[60..64].try_into().unwrap()) as usize;
+        let sections =
+            u16::from_le_bytes(bytes[offset + 6..offset + 8].try_into().unwrap()) as usize;
+        let headers = offset
+            + 24
+            + u16::from_le_bytes(bytes[offset + 20..offset + 22].try_into().unwrap()) as usize;
+        let key = bytes[headers..]
+            .chunks_exact(40)
+            .take(sections)
+            .find(|s| &s[..8] == b".alkey\0\0")
+            .unwrap();
+        let start = u32::from_le_bytes(key[20..24].try_into().unwrap()) as usize;
+        let len = u32::from_le_bytes(key[8..12].try_into().unwrap()) as usize;
+        assert_eq!(&bytes[start..start + len], KEY_BYTES);
         assert_eq!(bytes.len() as u64, release.size);
         assert_eq!(hex::encode(Sha256::digest(bytes)), release.sha256);
     }
