@@ -192,7 +192,7 @@ struct Candidate {
     exact: bool,
     info: TreeInfo,
 }
-fn candidate_dirs(plan: &Plan) -> Vec<Candidate> {
+fn candidate_dirs(plan: &Plan, bases: &[PathBuf]) -> Vec<Candidate> {
     let paths = vec![];
     if !plan.private_data || identify::runtime(&plan.name.to_lowercase()) {
         return paths;
@@ -205,11 +205,7 @@ fn candidate_dirs(plan: &Plan) -> Vec<Candidate> {
     {
         return paths;
     }
-    let bases = ["APPDATA", "LOCALAPPDATA", "ProgramData"]
-        .into_iter()
-        .filter_map(std::env::var_os)
-        .map(PathBuf::from);
-    data_candidates(product, &plan.dir, bases)
+    data_candidates(product, &plan.dir, bases.iter().cloned())
 }
 
 fn data_candidates(
@@ -282,13 +278,51 @@ fn running(plan: &Plan) -> bool {
 fn gone(path: &str) -> bool {
     matches!(Path::new(path).try_exists(), Ok(false))
 }
-fn finish_official(plan: &Plan) -> Result<(), String> {
+// Keep destructive OS operations behind one boundary for isolated execution tests.
+struct RemovalIo {
+    backups: PathBuf,
+    data_dirs: Vec<PathBuf>,
+    run: fn(&str, &Value) -> Result<Value, String>,
+    recycle: fn(&str) -> Result<(), String>,
+    running: fn(&Plan) -> bool,
+}
+
+impl RemovalIo {
+    fn system() -> Self {
+        Self {
+            backups: data("UninstallBackups"),
+            data_dirs: ["APPDATA", "LOCALAPPDATA", "ProgramData"]
+                .into_iter()
+                .filter_map(std::env::var_os)
+                .map(PathBuf::from)
+                .collect(),
+            run: |script, input| shell(script, input),
+            recycle,
+            running,
+        }
+    }
+
+    fn shell<T: serde::de::DeserializeOwned>(
+        &self,
+        script: &str,
+        input: &Value,
+    ) -> Result<T, String> {
+        serde_json::from_value((self.run)(script, input)?).map_err(|e| e.to_string())
+    }
+
+    fn inventory(&self) -> Result<Vec<Registration>, String> {
+        self.shell(INVENTORY, &json!({}))
+    }
+}
+
+fn finish_official(io: &RemovalIo, plan: &Plan) -> Result<(), String> {
     let cmd = plan.official.as_ref().ok_or("缺少经核对的官方卸载程序")?;
     if stamp(&cmd.exe) != plan.installer_stamp || stamp(&plan.exe) != plan.stamp {
         return Err("程序文件已变化，请重新确认".into());
     }
-    let result: Value =
-        shell(LAUNCH, cmd).map_err(|e| format!("官方卸载未启动或已取消，未清理残留。{e}"))?;
+    let result: Value = io
+        .shell(LAUNCH, &json!(cmd))
+        .map_err(|e| format!("官方卸载未启动或已取消，未清理残留。{e}"))?;
     match result["code"].as_i64() {
         Some(0) => {}
         Some(1602 | 1223 | 2) => return Err("官方卸载已取消或未完成，未清理残留".into()),
@@ -299,9 +333,10 @@ fn finish_official(plan: &Plan) -> Result<(), String> {
     // Start-Process -Wait waits for the process tree. Also verify the actual installation,
     // since some uninstallers return zero on cancel or hand off to an independent process.
     for _ in 0..20 {
-        if gone(&plan.exe) && !running(plan) {
+        if gone(&plan.exe) && !(io.running)(plan) {
             if cmd.msi
-                && inventory()?
+                && io
+                    .inventory()?
                     .iter()
                     .any(|r| Some(&r.key) == plan.reg.as_ref().map(|a| &a.key))
             {
@@ -314,7 +349,7 @@ fn finish_official(plan: &Plan) -> Result<(), String> {
     Err("官方卸载已退出，但尚未确认程序移除。可能已取消或仍在卸载，未清理残留".into())
 }
 
-fn backup_path(name: &str) -> Result<(PathBuf, String), String> {
+fn backup_path(io: &RemovalIo, name: &str) -> Result<(PathBuf, String), String> {
     use windows_sys::Win32::System::SystemInformation::GetLocalTime;
     let mut t = Default::default();
     unsafe { GetLocalTime(&mut t) };
@@ -324,7 +359,7 @@ fn backup_path(name: &str) -> Result<(PathBuf, String), String> {
         .take(32)
         .collect();
     let prefix = format!("{}-{:04}{:02}{:02}", name, t.wYear, t.wMonth, t.wDay);
-    let dir = data("UninstallBackups").join(uuid::Uuid::new_v4().simple().to_string());
+    let dir = io.backups.join(uuid::Uuid::new_v4().simple().to_string());
     if !plain_local(&display(&dir)) {
         return Err("备份目录不可用".into());
     }
@@ -332,23 +367,34 @@ fn backup_path(name: &str) -> Result<(PathBuf, String), String> {
     Ok((dir, prefix))
 }
 
+struct CleanupSnapshot<'a> {
+    related: &'a Value,
+    candidates: &'a [Candidate],
+    prefix: &'a str,
+    dir_created: Option<u64>,
+}
+
 fn clean(
+    io: &RemovalIo,
     plan: &Plan,
-    related: &Value,
-    candidates: &[Candidate],
-    prefix: &str,
+    snapshot: CleanupSnapshot<'_>,
     result: &mut Outcome,
     force: bool,
-    dir_created: Option<u64>,
 ) -> Result<(), String> {
-    let current = inventory()?;
+    let CleanupSnapshot {
+        related,
+        candidates,
+        prefix,
+        dir_created,
+    } = snapshot;
+    let current = io.inventory()?;
     if current.iter().any(|r| {
         Some(r) != plan.reg.as_ref()
             && (overlaps(r, &plan.dir) || Some(&r.key) == plan.reg.as_ref().map(|a| &a.key))
     }) {
         return Err("安装登记已变化或出现共享目录，已停止清理".into());
     }
-    if running(plan) {
+    if (io.running)(plan) {
         return Err("检测到软件进程，已停止清理".into());
     }
     let same_dir = dir_created.is_some() && stamp(&plan.dir).map(|s| s.0) == dir_created;
@@ -367,7 +413,7 @@ fn clean(
         {
             return Err("目录不再独占或存在其他版本，不能强制移除".into());
         }
-        recycle(&plan.dir)?;
+        (io.recycle)(&plan.dir)?;
         result.cleaned += 1;
     }
     if !gone(&plan.exe) {
@@ -384,7 +430,7 @@ fn clean(
             .filter(|cmd| !cmd.msi)
             .map(|cmd| cmd.exe.as_str())
             .collect::<Vec<_>>();
-        if same_dir && sole_tree(&plan.dir, &allowed) && recycle(&plan.dir).is_ok() {
+        if same_dir && sole_tree(&plan.dir, &allowed) && (io.recycle)(&plan.dir).is_ok() {
             result.cleaned += 1
         } else {
             result
@@ -409,7 +455,7 @@ fn clean(
             let check = r#"$link=(New-Object -ComObject WScript.Shell).CreateShortcut($inputData.path)
             (($link.TargetPath -eq $inputData.target) -and ($link.Arguments -ceq $inputData.args) -and
               ([string](Get-Item -LiteralPath $inputData.path).LastWriteTimeUtc.Ticks -eq $inputData.stamp)) | ConvertTo-Json"#;
-            if shell::<bool>(check, &link).unwrap_or(false) && recycle(p).is_ok() {
+            if io.shell::<bool>(check, link).unwrap_or(false) && (io.recycle)(p).is_ok() {
                 result.cleaned += 1
             } else {
                 result
@@ -437,7 +483,7 @@ fn clean(
             && !plan.official.as_ref().is_some_and(|cmd| cmd.msi)
     });
     let input = json!({"before":before,"app":plan.reg,"backup":result.backup,"exe":plan.exe,"prefix":prefix,"removeKey":remove_key});
-    match shell::<Outcome>(PRUNE, &input) {
+    match io.shell::<Outcome>(PRUNE, &input) {
         Ok(done) => {
             result.cleaned += done.cleaned;
             result.warnings.extend(done.warnings)
@@ -461,7 +507,7 @@ fn clean(
     let mut settings = vec![];
     if !others && plan.private_data {
         for original in related["settings"].as_array().into_iter().flatten() {
-            let check = shell::<Vec<Value>>(SETTINGS, &json!({"plan":plan,"expected":original}));
+            let check = io.shell::<Vec<Value>>(SETTINGS, &json!({"plan":plan,"expected":original}));
             if let Ok(rows) = check {
                 if let Some(value) = rows.into_iter().find(|r| r == original) {
                     settings.push(value);
@@ -507,7 +553,8 @@ fn clean(
     Ok(())
 }
 
-fn execute(
+fn execute_with(
+    io: &RemovalIo,
     plan: &Plan,
     mode: &str,
     agent: Option<&AgentEntry>,
@@ -528,19 +575,19 @@ fn execute(
         });
     }
     progress("正在检查运行状态");
-    if running(plan) {
+    if (io.running)(plan) {
         return Err("软件仍在运行，请先关闭软件和托盘进程，再重试".into());
     }
     progress("正在备份软件身份和关联项");
-    let (folder, prefix) = backup_path(&plan.name)?;
-    let mut related: Value = shell(
+    let (folder, prefix) = backup_path(io, &plan.name)?;
+    let mut related: Value = io.shell(
         RELATED,
         &json!({"exe":plan.exe,"dir":plan.dir,"uninstaller":plan.official.as_ref().filter(|c|!c.msi).map(|c|&c.exe)}),
     )?;
     if plan.private_data {
-        related["settings"] = shell(SETTINGS, &json!({"plan":plan}))?;
+        related["settings"] = io.shell(SETTINGS, &json!({"plan":plan}))?;
     }
-    let candidates = candidate_dirs(plan);
+    let candidates = candidate_dirs(plan, &io.data_dirs);
     let dir_created = stamp(&plan.dir).map(|s| s.0);
     save(
         &folder.join("snapshot.json"),
@@ -550,17 +597,17 @@ fn execute(
         backup: display(&folder),
         ..Default::default()
     };
-    if running(plan) {
+    if (io.running)(plan) {
         return Err("软件正在运行，请关闭后再重试".into());
     }
     if let Some(app) = &plan.reg {
-        if !inventory()?.contains(app) {
+        if !io.inventory()?.contains(app) {
             return Err("卸载登记已变化，请重新确认".into());
         }
     }
     if !force && !portable {
         progress("等待官方卸载完成，请留意厂商窗口");
-        finish_official(plan)?;
+        finish_official(io, plan)?;
     }
     if mode != "normal" {
         progress("正在复查残留、备份登记并移入回收站");
@@ -570,13 +617,16 @@ fn execute(
                 .extend(w.iter().filter_map(|s| s.as_str().map(String::from)))
         }
         if let Err(e) = clean(
+            io,
             plan,
-            &related,
-            &candidates,
-            &prefix,
+            CleanupSnapshot {
+                related: &related,
+                candidates: &candidates,
+                prefix: &prefix,
+                dir_created,
+            },
             &mut result,
             force || portable,
-            dir_created,
         ) {
             if !gone(&plan.exe) {
                 return Err(e);
@@ -586,6 +636,15 @@ fn execute(
     }
     progress("正在更新软件目录");
     Ok(result)
+}
+
+fn execute(
+    plan: &Plan,
+    mode: &str,
+    agent: Option<&AgentEntry>,
+    progress: impl Fn(&str),
+) -> Result<Outcome, String> {
+    execute_with(&RemovalIo::system(), plan, mode, agent, progress)
 }
 
 #[tauri::command]
@@ -632,7 +691,15 @@ pub async fn review_removal(token: String, indices: Vec<usize>) -> Result<usize,
         {
             return Err("软件状态已变化，请勿继续清理".into());
         }
-        let current = inventory()?;
+        RemovalIo::system().review(&review, &indices)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+impl RemovalIo {
+    fn review(&self, review: &Review, indices: &[usize]) -> Result<usize, String> {
+        let current = self.inventory()?;
         let mut count = 0;
         for (index, c) in review.candidates.iter().enumerate() {
             if indices.contains(&index)
@@ -647,7 +714,7 @@ pub async fn review_removal(token: String, indices: Vec<usize>) -> Result<usize,
                             .as_ref()
                             .is_some_and(|a| r.publisher.eq_ignore_ascii_case(&a.publisher))
                 })
-                && recycle(&c.path).is_ok()
+                && (self.recycle)(&c.path).is_ok()
             {
                 count += 1
             }
@@ -667,18 +734,17 @@ pub async fn review_removal(token: String, indices: Vec<usize>) -> Result<usize,
                 let file = PathBuf::from(&review.backup)
                     .join(format!("{}-settings-{n}.reg", review.prefix));
                 if plain_local(&display(&file))
-                    && shell::<bool>(
-                        SETTINGS,
-                        &json!({"plan":review.plan,"expected":row,"backup":file}),
-                    )
-                    .unwrap_or(false)
+                    && self
+                        .shell::<bool>(
+                            SETTINGS,
+                            &json!({"plan":review.plan,"expected":row,"backup":file}),
+                        )
+                        .unwrap_or(false)
                 {
                     count += 1
                 }
             }
         }
         Ok(count)
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    }
 }

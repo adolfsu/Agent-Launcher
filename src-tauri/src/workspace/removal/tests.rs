@@ -1,5 +1,209 @@
 use super::*;
 
+fn fixture(root: &Path) -> (Plan, RemovalIo) {
+    let dir = root.join("Solo");
+    fs::create_dir(&dir).unwrap();
+    let exe = dir.join("Solo.exe");
+    fs::write(&exe, "fixture").unwrap();
+    let item = RawSoftwareItem {
+        name: "Solo".into(),
+        path: display(&exe),
+        args: String::new(),
+        source: "手动添加".into(),
+        publisher: None,
+        version: None,
+    };
+    let software = merge(&[], vec![item], vec![]).unwrap().items.remove(0);
+    let plan = resolve(&software, &[], &[]);
+    assert_eq!(plan.kind, "portable");
+    let io = RemovalIo {
+        backups: root.join("backups"),
+        data_dirs: vec![root.join("profile")],
+        running: |_| false,
+        recycle: |path| {
+            let path = Path::new(path);
+            fs::rename(path, path.with_extension("recycled")).map_err(|e| e.to_string())
+        },
+        run: |script, input| match script {
+            RELATED => Ok(json!({"links":[]})),
+            INVENTORY | SETTINGS => Ok(json!([])),
+            PRUNE => {
+                let backup = Path::new(input["backup"].as_str().unwrap());
+                assert!(backup.join("snapshot.json").is_file());
+                assert!(gone(input["exe"].as_str().unwrap()));
+                Ok(json!({"cleaned":0,"warnings":[]}))
+            }
+            _ => panic!("unexpected OS operation"),
+        },
+    };
+    (plan, io)
+}
+
+#[test]
+fn portable_removal_requires_backup_then_supports_retry_and_restore() {
+    let temp = tempfile::tempdir().unwrap();
+    let (plan, mut io) = fixture(temp.path());
+    let run = |io: &RemovalIo, mode| execute_with(io, &plan, mode, None, |_| {});
+    assert!(run(&io, "normal").unwrap().list_only);
+    assert!(!io.backups.exists());
+    fs::write(&io.backups, "blocked").unwrap();
+    assert!(run(&io, "clean").is_err());
+    assert!(Path::new(&plan.exe).exists());
+    fs::remove_file(&io.backups).unwrap();
+    let recycle = io.recycle;
+    io.recycle = |_| Err("拒绝访问".into());
+    assert_eq!(run(&io, "clean").err().unwrap(), "拒绝访问");
+    assert!(Path::new(&plan.exe).exists());
+    io.recycle = recycle;
+    let result = run(&io, "clean").unwrap();
+    assert_eq!(result.cleaned, 1);
+    let snapshot: Value =
+        serde_json::from_slice(&fs::read(Path::new(&result.backup).join("snapshot.json")).unwrap())
+            .unwrap();
+    assert_eq!(snapshot["identity"]["exe"], plan.exe);
+    assert!(gone(&plan.exe));
+    fs::rename(
+        temp.path().join("Solo.recycled"),
+        snapshot["identity"]["dir"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(fs::read_to_string(&plan.exe).unwrap(), "fixture");
+}
+
+#[test]
+fn new_program_after_snapshot_blocks_cleanup() {
+    let temp = tempfile::tempdir().unwrap();
+    let (plan, io) = fixture(temp.path());
+    let extra = Path::new(&plan.dir).join("Second.exe");
+    let result = execute_with(&io, &plan, "clean", None, |step| {
+        if step.contains("复查残留") {
+            fs::write(&extra, "second").unwrap();
+        }
+    });
+    assert!(result.err().unwrap().contains("不再独占"));
+    assert!(extra.exists() && !gone(&plan.exe));
+}
+
+#[test]
+fn cancelled_failed_or_interrupted_official_uninstall_preserves_files_and_snapshot() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut plan, mut io) = fixture(temp.path());
+    plan.kind = "official".into();
+    plan.official = Some(Official {
+        exe: plan.exe.clone(),
+        args: vec![],
+        msi: false,
+    });
+    plan.installer_stamp = plan.stamp;
+    io.run = |script, input| match script {
+        RELATED => Ok(json!({})),
+        LAUNCH => Ok(json!({"code":input["args"][0].as_str().unwrap().parse::<i32>().ok()})),
+        _ => panic!("cleanup must not start"),
+    };
+    for (code, reason) in [
+        ("1602", "取消"),
+        ("1223", "取消"),
+        ("42", "42"),
+        ("3010", "重启"),
+        ("", "未取得"),
+    ] {
+        plan.official.as_mut().unwrap().args = vec![code.into()];
+        let err = execute_with(&io, &plan, "clean", None, |_| {})
+            .err()
+            .unwrap();
+        assert!(err.contains(reason), "{err}");
+        assert!(!gone(&plan.exe));
+    }
+    assert_eq!(fs::read_dir(io.backups).unwrap().count(), 5);
+}
+
+#[test]
+fn review_recycles_only_selected_unchanged_data_with_no_new_owner() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut plan, io) = fixture(temp.path());
+    let base = &io.data_dirs[0];
+    for name in ["Solo", "Solo-cache", "Solo.old"] {
+        fs::create_dir_all(base.join(name)).unwrap();
+    }
+    plan.kind = "broken".into();
+    plan.private_data = true;
+    plan.reg = Some(Registration {
+        name: "Solo".into(),
+        ..Default::default()
+    });
+    let candidates = candidate_dirs(&plan, &io.data_dirs);
+    let backup = io.backups.join("sample");
+    fs::create_dir_all(&backup).unwrap();
+    save(&backup.join("snapshot.json"), &candidates).unwrap();
+    let mut outcome = Outcome {
+        backup: display(&backup),
+        ..Default::default()
+    };
+    clean(
+        &io,
+        &plan,
+        CleanupSnapshot {
+            related: &json!({}),
+            candidates: &candidates,
+            prefix: "sample",
+            dir_created: stamp(&plan.dir).map(|s| s.0),
+        },
+        &mut outcome,
+        true,
+    )
+    .unwrap();
+    assert_eq!(outcome.cleaned, 1);
+    assert_eq!(outcome.review.len(), 3);
+    let review = REVIEW.lock().unwrap().take().unwrap();
+    assert_eq!(io.review(&review, &[]).unwrap(), 0);
+    let index = |name: &str| {
+        review
+            .candidates
+            .iter()
+            .position(|c| Path::new(&c.path) == base.join(name))
+            .unwrap()
+    };
+    fs::write(base.join("Solo.old/new"), "later").unwrap();
+    assert_eq!(
+        io.review(&review, &[index("Solo"), index("Solo.old")])
+            .unwrap(),
+        1
+    );
+    assert!(!base.join("Solo").exists());
+    assert!(base.join("Solo-cache").is_dir() && base.join("Solo.old/new").is_file());
+    let cache = index("Solo-cache");
+    let mut conflict = io;
+    conflict.run = |script, _| {
+        assert_eq!(script, INVENTORY);
+        Ok(json!([Registration::default()]))
+    };
+    assert_eq!(conflict.review(&review, &[cache]).unwrap(), 0);
+    assert!(temp.path().join("profile/Solo-cache").exists());
+}
+
+#[test]
+fn prune_restores_task_and_service_after_failure_and_skips_failed_backups() {
+    let temp = tempfile::tempdir().unwrap();
+    let script = PRUNE
+        .replace(r#"& "$env:SystemRoot\System32\reg.exe""#, "Mock-Export")
+        .replace(r#"& "$env:SystemRoot\System32\sc.exe""#, "Mock-Delete");
+    assert!(!script.contains(".exe\""));
+    let test = include_str!("prune-test.ps1").replace("# PRUNE", &script);
+    let output = Command::new("pwsh.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &test])
+        .env("LAUNCHER_FIXTURE", temp.path())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(temp.path().join("sample-task-0.xml").is_file());
+    assert!(temp.path().join("sample-service-0.reg").is_file());
+}
+
 #[test]
 fn external_data_including_exact_names_requires_review_and_revalidation() {
     let temp = tempfile::tempdir().unwrap();
