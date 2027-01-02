@@ -78,6 +78,7 @@ struct Ticket {
     id: String,
     plan: Plan,
 }
+const PREVIEW_TTL: Duration = Duration::from_secs(300);
 static TICKETS: LazyLock<Mutex<std::collections::HashMap<String, Ticket>>> =
     LazyLock::new(Default::default);
 static OPERATION: Mutex<()> = Mutex::new(());
@@ -124,30 +125,34 @@ fn lookup(app: &tauri::AppHandle, id: &str) -> Result<(Plan, Option<AgentEntry>)
     Ok((plan, agent))
 }
 
+fn register_preview(id: String, plan: Plan) -> Preview {
+    let preview = Preview {
+        product: plan
+            .reg
+            .as_ref()
+            .map_or_else(|| plan.name.clone(), |r| r.name.clone()),
+        kind: plan.kind.clone(),
+        dir: plan.dir.clone(),
+        token: uuid::Uuid::new_v4().to_string(),
+    };
+    let mut tickets = TICKETS.lock().unwrap();
+    tickets.retain(|_, ticket| ticket.at.elapsed() <= PREVIEW_TTL);
+    tickets.insert(
+        preview.token.clone(),
+        Ticket {
+            at: Instant::now(),
+            id,
+            plan,
+        },
+    );
+    preview
+}
+
 #[tauri::command]
 pub async fn prepare_removal(app: tauri::AppHandle, id: String) -> Result<Preview, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let (plan, _) = lookup(&app, &id)?;
-        let preview = Preview {
-            product: plan
-                .reg
-                .as_ref()
-                .map_or_else(|| plan.name.clone(), |r| r.name.clone()),
-            kind: plan.kind.clone(),
-            dir: plan.dir.clone(),
-            token: uuid::Uuid::new_v4().to_string(),
-        };
-        let mut tickets = TICKETS.lock().unwrap();
-        tickets.clear();
-        tickets.insert(
-            preview.token.clone(),
-            Ticket {
-                at: Instant::now(),
-                id,
-                plan,
-            },
-        );
-        Ok(preview)
+        Ok(register_preview(id, plan))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -663,7 +668,7 @@ pub async fn run_removal(
             .ok_or("请重新确认软件")?;
         let _ = progress.send("正在重新核对软件身份".into());
         let (plan, agent) = lookup(&app, &ticket.id)?;
-        if ticket.at.elapsed() > Duration::from_secs(300) || ticket.plan != plan {
+        if ticket.at.elapsed() > PREVIEW_TTL || ticket.plan != plan {
             return Err("软件信息已变化，请重新确认".into());
         }
         let mut result = execute(&plan, &mode, agent.as_ref(), |s| {

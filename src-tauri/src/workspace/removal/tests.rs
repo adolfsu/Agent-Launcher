@@ -41,6 +41,28 @@ fn fixture(root: &Path) -> (Plan, RemovalIo) {
 }
 
 #[test]
+fn late_preview_preserves_the_current_confirmation() {
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let (plan_a, _) = fixture(first.path());
+    let (plan_b, _) = fixture(second.path());
+    let expired = register_preview("old".into(), plan_a.clone());
+    TICKETS.lock().unwrap().get_mut(&expired.token).unwrap().at -= PREVIEW_TTL;
+    // A started first but its lookup finished after B was already on screen.
+    let current = register_preview("B".into(), plan_b.clone());
+    let late = register_preview("A".into(), plan_a);
+    let mut tickets = TICKETS.lock().unwrap();
+    tickets.remove(&late.token);
+    assert!(!tickets.contains_key(&expired.token));
+    let ticket = tickets
+        .remove(&current.token)
+        .expect("B should still be valid");
+    assert!(tickets.remove(&current.token).is_none());
+    assert_eq!(ticket.id, "B");
+    assert_eq!(ticket.plan, plan_b);
+}
+
+#[test]
 fn portable_removal_requires_backup_then_supports_retry_and_restore() {
     let temp = tempfile::tempdir().unwrap();
     let (plan, mut io) = fixture(temp.path());
