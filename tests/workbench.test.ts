@@ -96,16 +96,32 @@ test('out-of-order full responses preserve a later pin, folder move and authorit
   assert.equal(latestConfig(removed, removed), removed);
 });
 
-test('proxy status read error survives an older successful poll and clears on a new read', async () => {
+test('overlapping proxy ticks share one read and one update', async () => {
+  const controller = createProxyController();
+  const pending = deferred<ProxyStatus>();
+  let reads = 0;
+  let updates = 0;
+  const tick = () => controller.poll(() => { reads++; return pending.promise; }, () => { updates++; });
+  const both = Promise.all([tick(), tick()]);
+  assert.equal(reads, 1);
+  pending.resolve({ enabled: false } as ProxyStatus);
+  assert.deepEqual(await both, [true, true]);
+  assert.equal(updates, 1);
+});
+
+test('fresh reads wait for a stale poll and a later success clears the error', async () => {
   const controller = createProxyController();
   const pending = deferred<ProxyStatus>();
   let state = 'loading';
   const update = () => { state = 'ready'; };
   const failed = () => { state = 'failed'; };
   const older = controller.poll(() => pending.promise, update, failed);
-  await controller.poll(async () => { throw Error('read'); }, update, failed);
+  let called = false;
+  const fresh = controller.poll(async () => { called = true; throw Error('read'); }, update, failed, true);
+  assert.equal(called, false);
   pending.resolve({ enabled: true } as ProxyStatus);
-  await older;
+  assert.equal(await older, false);
+  await fresh;
   assert.equal(state, 'failed');
   await controller.poll(() => pending.promise, update, failed);
   assert.equal(state, 'ready');

@@ -203,11 +203,12 @@ export function App() {
     return () => { disposed = true; };
   }, [configReady, workspace.active, showSettings]);
 
-  const refreshProxyStatus = useCallback(async () => {
+  const refreshProxyStatus = useCallback(async (periodic = false) => {
     await proxyControllerRef.current.poll(
-      () => invoke<ProxyStatus>('get_proxy_status'),
+      () => invoke<ProxyStatus>('get_proxy_status', { periodic }),
       (status) => { setProxyStatus(status); setProxyReadFailed(false); },
       () => { setProxyStatus(null); setProxyReadFailed(true); },
+      !periodic,
     );
   }, []);
 
@@ -297,12 +298,20 @@ export function App() {
 
   useEffect(() => {
     if (!monitorAgents) return;
+    let disposed = false;
+    let polling = false;
     const timer = setInterval(() => {
+      if (polling) return;
+      polling = true;
       void invoke<boolean>('workspace_active')
-        .then((ok) => ok ? refreshProxyStatus() : undefined)
-        .catch(() => {});
+        .then((ok) => ok && !disposed ? refreshProxyStatus(true) : undefined)
+        .catch(() => {})
+        .finally(() => { polling = false; });
     }, 5000);
-    return () => clearInterval(timer);
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+    };
   }, [refreshProxyStatus, monitorAgents]);
 
   const anyModalOpen =
@@ -665,7 +674,7 @@ export function App() {
       },
       (e) => {
         showNotice(String(e), true);
-        void Promise.resolve().then(refreshProxyStatus);
+        void Promise.resolve().then(() => refreshProxyStatus());
       },
     );
   };
@@ -681,7 +690,7 @@ export function App() {
       },
       (e) => {
         showNotice(String(e), true);
-        void Promise.resolve().then(refreshProxyStatus);
+        void Promise.resolve().then(() => refreshProxyStatus());
       },
     );
   };

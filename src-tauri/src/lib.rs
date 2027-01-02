@@ -1129,12 +1129,16 @@ fn update_proxy_config(
 }
 
 #[tauri::command]
-async fn get_proxy_status(state: State<'_, AppState>) -> Result<ProxyStatus, String> {
+async fn get_proxy_status(
+    state: State<'_, AppState>,
+    periodic: Option<bool>,
+) -> Result<ProxyStatus, String> {
     let (agents, proxy_cfg) = {
         let cfg = state.config.lock().unwrap();
         (cfg.agents.clone(), cfg.proxy_config.clone())
     };
-    proxy::get_proxy_status(&agents, &proxy_cfg).await
+    let sampler = periodic.unwrap_or(false).then_some(&state.status_monitor);
+    proxy::get_proxy_status(&agents, &proxy_cfg, sampler).await
 }
 
 #[tauri::command]
@@ -1163,7 +1167,7 @@ async fn set_proxy_mode(state: State<'_, AppState>, mode: String) -> Result<Prox
         (cfg.agents.clone(), cfg.proxy_config.clone())
     };
     proxy::set_mihomo_mode(&proxy_cfg, &mode).await?;
-    proxy::get_proxy_status(&agents, &proxy_cfg).await
+    proxy::get_proxy_status(&agents, &proxy_cfg, None).await
 }
 
 #[tauri::command]

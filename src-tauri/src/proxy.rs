@@ -554,9 +554,29 @@ async fn patch_mode(controller: &Controller, normalized: &str) -> Result<(), Str
     Ok(())
 }
 
+pub(crate) async fn vpn_running(
+    agent: &AgentEntry,
+    sampler: Option<&crate::status::StatusSampler>,
+) -> Result<bool, String> {
+    if let Some(sampler) = sampler {
+        if let Some(running) = sampler.recent_running(agent).await {
+            return Ok(running);
+        }
+    }
+    let agent = agent.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        process::get_agent_statuses(&[agent])
+            .first()
+            .is_some_and(|s| s.running)
+    })
+    .await
+    .map_err(|e| format!("读取代理进程失败：{e}"))
+}
+
 pub async fn get_proxy_status(
     agents: &[AgentEntry],
     proxy_cfg: &ProxyConfig,
+    sampler: Option<&crate::status::StatusSampler>,
 ) -> Result<ProxyStatus, String> {
     let (enabled, reg_server) = read_system_proxy()?;
     let detected = detect_clash_verge();
@@ -567,10 +587,7 @@ pub async fn get_proxy_status(
     };
     let vpn_agent = resolve_vpn_agent(agents, proxy_cfg);
     let vpn_running = if let Some(agent) = vpn_agent {
-        process::get_agent_statuses(std::slice::from_ref(agent))
-            .first()
-            .map(|s| s.running)
-            .unwrap_or(false)
+        vpn_running(agent, sampler).await?
     } else {
         false
     };
@@ -602,12 +619,13 @@ pub async fn toggle_system_proxy(
         let targets = proxy_targets(&server)?;
         let vpn = resolve_vpn_agent(agents, proxy_cfg);
         if let Some(vpn_agent) = vpn {
-            let running = process::get_agent_statuses(std::slice::from_ref(vpn_agent))
-                .first()
-                .map(|s| s.running)
-                .unwrap_or(false);
-            if !running {
-                process::start_agent(vpn_agent, None, false)?;
+            if !vpn_running(vpn_agent, None).await? {
+                let target = vpn_agent.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    process::start_agent(&target, None, false)
+                })
+                .await
+                .map_err(|e| e.to_string())??;
             }
         }
         enable_when_ready(&targets, Duration::from_secs(8), || {
@@ -644,7 +662,7 @@ pub async fn toggle_system_proxy(
         ProxyLease::clear()?;
     }
 
-    get_proxy_status(agents, proxy_cfg).await
+    get_proxy_status(agents, proxy_cfg, None).await
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
