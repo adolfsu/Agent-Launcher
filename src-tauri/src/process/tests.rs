@@ -429,24 +429,41 @@ fn restart_preflight_and_shutdown_preserve_independent_new_processes() {
     };
     let mut original = launch();
     let missing = temp.path().join("moved").to_str().unwrap().to_owned();
-    assert!(restart_agent(&agent, Some(missing.clone())).is_err());
+    assert!(restart_agent(&agent, Some(missing.clone()), || panic!()).is_err());
     agent.args.push('"');
-    assert!(restart_agent(&agent, None).is_err());
+    assert!(restart_agent(&agent, None, || panic!()).is_err());
     assert!(original.try_wait().unwrap().is_none());
     let targets = capture_targets(&agent).unwrap();
     assert!(targets.iter().any(|p| p.pid == original.id()));
     let mut independent = launch();
-    stop_targets(&targets, false).unwrap();
+    assert_eq!(
+        stop_targets(&targets, false, || false).unwrap(),
+        StopOutcome::Cancelled
+    );
+    assert!(original.try_wait().unwrap().is_none());
+    assert_eq!(
+        stop_targets(&targets, false, || true).unwrap(),
+        StopOutcome::Forced
+    );
     assert!(original.try_wait().unwrap().is_some());
     assert!(independent.try_wait().unwrap().is_none());
     agent.args.pop();
     agent.working_dir = Some(missing);
-    restart_agent(&agent, None).unwrap();
+    assert_eq!(
+        restart_agent(&agent, None, || false).unwrap(),
+        StopOutcome::Cancelled
+    );
+    assert!(independent.try_wait().unwrap().is_none());
+    assert_eq!(capture_targets(&agent).unwrap().len(), 1);
+    assert_eq!(
+        restart_agent(&agent, None, || true).unwrap(),
+        StopOutcome::Forced
+    );
     assert!(independent.try_wait().unwrap().is_some());
     let restarted = capture_targets(&agent).unwrap();
     assert_eq!(restarted.len(), 1);
     assert_ne!(restarted[0].pid, independent.id());
-    stop_targets(&restarted, true).unwrap();
+    stop_targets(&restarted, true, || panic!()).unwrap();
 }
 
 #[test]

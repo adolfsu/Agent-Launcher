@@ -815,7 +815,7 @@ impl ProcessTarget {
             windows_sys::Win32::System::Threading::WaitForSingleObject(
                 self.handle.as_raw_handle(),
                 0,
-            ) == windows_sys::Win32::Foundation::WAIT_TIMEOUT
+            ) != windows_sys::Win32::Foundation::WAIT_OBJECT_0
         }
     }
     fn terminate(&self) -> Result<(), String> {
@@ -840,9 +840,20 @@ impl ProcessTarget {
     }
 }
 
-fn stop_targets(targets: &[ProcessTarget], force: bool) -> Result<(), String> {
+#[derive(Debug, PartialEq, serde::Serialize)]
+pub enum StopOutcome {
+    Closed,
+    Forced,
+    Cancelled,
+}
+
+fn stop_targets(
+    targets: &[ProcessTarget],
+    force: bool,
+    confirm: impl FnOnce() -> bool,
+) -> Result<StopOutcome, String> {
     if targets.is_empty() {
-        return Ok(());
+        return Ok(StopOutcome::Closed);
     }
     let wait = |limit| {
         let start = Instant::now();
@@ -863,14 +874,18 @@ fn stop_targets(targets: &[ProcessTarget], force: bool) -> Result<(), String> {
                 .collect(),
         )?;
         if wait(Duration::from_millis(1200)) {
-            return Ok(());
+            return Ok(StopOutcome::Closed);
+        }
+        // Keep the original handles across the prompt, even if the user takes time to save.
+        if !confirm() {
+            return Ok(StopOutcome::Cancelled);
         }
     }
     for p in targets {
         p.terminate()?;
     }
     if wait(Duration::from_secs(4)) {
-        Ok(())
+        Ok(StopOutcome::Forced)
     } else {
         Err("目标进程未能及时退出".into())
     }
@@ -934,14 +949,25 @@ fn capture_targets(agent: &AgentEntry) -> Result<Vec<ProcessTarget>, String> {
     Ok(targets)
 }
 
-pub fn stop_agent(agent: &AgentEntry, force: bool) -> Result<(), String> {
-    stop_targets(&capture_targets(agent)?, force)
+pub fn stop_agent(
+    agent: &AgentEntry,
+    force: bool,
+    confirm: impl FnOnce() -> bool,
+) -> Result<StopOutcome, String> {
+    stop_targets(&capture_targets(agent)?, force, confirm)
 }
 
-pub fn restart_agent(agent: &AgentEntry, override_dir: Option<String>) -> Result<(), String> {
+pub fn restart_agent(
+    agent: &AgentEntry,
+    override_dir: Option<String>,
+    confirm: impl FnOnce() -> bool,
+) -> Result<StopOutcome, String> {
     let mut plan = LaunchPlan::prepare(agent, override_dir.as_deref())?;
-    stop_agent(agent, false)?;
-    plan.launch(true)
+    let outcome = stop_agent(agent, false, confirm)?;
+    if outcome != StopOutcome::Cancelled {
+        plan.launch(true)?;
+    }
+    Ok(outcome)
 }
 
 pub(crate) fn agent_location(agent: &AgentEntry) -> Result<PathBuf, String> {

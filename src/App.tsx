@@ -393,8 +393,9 @@ export function App() {
   const handleStop = async (agent: AgentEntry, force: boolean) => {
     setAgentBusy(agent.id, true);
     try {
-      await invoke('stop_agent', { id: agent.id, force });
-      showNotice(force ? `已强制结束 ${agent.name}` : `已关闭 ${agent.name}`);
+      const outcome = await invoke<string>('stop_agent', { id: agent.id, force });
+      if (outcome === 'Cancelled') showNotice('已取消关闭');
+      else showNotice(outcome === 'Forced' ? `已强制结束 ${agent.name}` : `已关闭 ${agent.name}`);
       setTimeout(() => void refreshStatuses(), 500);
     } catch (e) {
       showNotice(String(e), true);
@@ -406,11 +407,11 @@ export function App() {
   const handleRestart = async (agent: AgentEntry) => {
     setAgentBusy(agent.id, true);
     try {
-      await invoke('restart_agent', {
+      const outcome = await invoke<string>('restart_agent', {
         id: agent.id,
         workingDir: null,
       });
-      showNotice(`已重启 ${agent.name}`);
+      showNotice(outcome === 'Cancelled' ? '已取消重启' : `已重启 ${agent.name}`);
       setTimeout(() => void refreshStatuses(), 800);
     } catch (e) {
       showNotice(String(e), true);

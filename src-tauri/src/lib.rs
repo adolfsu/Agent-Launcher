@@ -954,8 +954,28 @@ async fn stop_idle_agents(
     .map_err(|e| e.to_string())?
 }
 
+fn confirm_termination(app: &AppHandle, name: &str, action: &str) -> bool {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+    app.dialog()
+        .message(format!(
+            "{name} 仍在运行，可能正在等待保存。强制结束会丢失未保存的内容。"
+        ))
+        .title(format!("确认{action}"))
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "强制结束".into(),
+            "取消".into(),
+        ))
+        .blocking_show()
+}
+
 #[tauri::command]
-async fn stop_agent(state: State<'_, AppState>, id: String, force: bool) -> Result<(), String> {
+async fn stop_agent(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    force: bool,
+) -> Result<process::StopOutcome, String> {
     let _switch = state.proxy_switch.lock().await;
     let (agent, lease, associated) = {
         let cfg = state.config.lock().unwrap();
@@ -976,11 +996,15 @@ async fn stop_agent(state: State<'_, AppState>, id: String, force: bool) -> Resu
     // Only the client associated with an active lease needs the switch lock through exit.
     let _guard = (associated || lease.is_some()).then_some(_switch);
     tauri::async_runtime::spawn_blocking(move || {
-        process::stop_agent(&agent, force)?;
-        if let Some(lease) = lease {
-            lease.restore()?;
+        let outcome = process::stop_agent(&agent, force, || {
+            confirm_termination(&app, &agent.name, "关闭")
+        })?;
+        if outcome != process::StopOutcome::Cancelled {
+            if let Some(lease) = lease {
+                lease.restore()?;
+            }
         }
-        Ok(())
+        Ok(outcome)
     })
     .await
     .map_err(|e| format!("任务执行失败: {}", e))?
@@ -988,10 +1012,11 @@ async fn stop_agent(state: State<'_, AppState>, id: String, force: bool) -> Resu
 
 #[tauri::command]
 async fn restart_agent(
+    app: AppHandle,
     state: State<'_, AppState>,
     id: String,
     working_dir: Option<String>,
-) -> Result<(), String> {
+) -> Result<process::StopOutcome, String> {
     let switch = state.proxy_switch.lock().await;
     let agent = state.agent(&id)?;
     let lease = proxy::ProxyLease::for_agent(&id)?;
@@ -1001,7 +1026,9 @@ async fn restart_agent(
     };
     let _guard = (associated || lease.is_some()).then_some(switch);
     tauri::async_runtime::spawn_blocking(move || {
-        let result = process::restart_agent(&agent, working_dir);
+        let result = process::restart_agent(&agent, working_dir, || {
+            confirm_termination(&app, &agent.name, "重启")
+        });
         if let (Err(err), Some(lease)) = (&result, lease) {
             if !process::get_agent_statuses(std::slice::from_ref(&agent))
                 .iter()
